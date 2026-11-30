@@ -26,13 +26,23 @@ says there is no certificate, tell the user to run `voice talk setup` first.
 2. Start it as a **background** command (run_in_background), pinned to this session's project:
    `voice talk --project "$(basename "$PWD")"`
 3. Read its first lines of output and tell the user, briefly: the address for this Mac
-   (`http://localhost:8445/`), the address for paired phones if it printed one, that one tap on
+   (`http://localhost:8445/`), the address for paired phones if it printed one (if it says phones are off for lack of a
+   certificate: `voice talk setup` in a Terminal tab turns them on, no restart needed), that one tap on
    the page starts it, and that the server stops when this session ends or with `/voice-talk off`.
 4. Show the phone its address as a QR code: if a phone is paired (`"paired"` in the status is
    above 0, or the output said so), run `voice talk qr --open`. It opens the code in a window;
    say in one line that a paired phone can scan it to open the page. It holds only the address,
    no secret. If no phone is paired, say `/voice-talk pair` instead: that QR code pairs the
    phone and opens the page in one scan.
+
+**In the desktop app (Code tab)** there is no terminal pane the server can type into: the
+phone's words reach this session only while it waits in `voice listen once`. So after the
+steps above, also do what `/voice-app` does: run `voice session on`, then start
+`voice listen once --json` as a **background** command, and start it again after every reply
+(also after a `timeout`). While a page is streaming, that wait keeps the Mac's mic closed and
+only takes what the phone sends. Without it the page says "NOT SENT: no Claude session is
+listening". You are in the desktop app when `$ITERM_SESSION_ID` is empty.
+With `off`, also stop that background wait.
 
 What arrives from the page is typed into this session as an ordinary user message (the user
 authorized that by typing this command). It is a transcript, so mis-hearings happen: if it is

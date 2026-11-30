@@ -131,8 +131,8 @@ In a Claude Code session:
 ! voice listen wake     # hands-free, wake word "Claude" / "Hey Claude"
 ```
 (or `voice listen` with no wake word, if you're alone). Then talk. A 2.5-second pause sends what you said.
-- "**switch to** *project*" moves the mic to another open Claude session; "**which projects**"
-  lists them. Projects show up after they've finished one reply.
+- "**switch to** *project*" moves the mic to another open Claude session; "**go back**" returns to the
+  one before; "**which projects**" lists them. Projects show up after they've finished one reply.
 - "**command** *name*" runs an allowed slash command: "command compact", or "command clear",
   which asks you to say yes first. Add your own skills to `"commands"` in the config.
 - "**stop listening**" turns the mic off.
@@ -158,9 +158,9 @@ that session; the reply plays in the page.
 **Then the phone** (once per Mac, then once per phone):
 
 ```bash
-brew install mkcert qrencode
+brew install mkcert qrencode   # setup offers this if you skip it
 voice talk setup     # makes an HTTPS certificate for this Mac (no sudo)
-voice talk ca        # QR code + steps: the phone learns to trust this Mac
+voice talk ca        # QR code + steps: the phone learns to trust this Mac (--open: in a window)
 ```
 
 A phone's browser only gives a page the microphone over HTTPS it trusts, so the phone has to
@@ -192,7 +192,7 @@ How it behaves:
 - **The page must stay in front.** A phone browser stops the microphone when the page is
   hidden or the phone locks; the page keeps the screen on while it listens. Tap once to start again.
 - **While Claude works, and while the reply plays, nothing you say is sent.** A beep tells
-  you it's your turn. "Stop listening" still works while Claude works.
+  you it's your turn. "Stop listening", "switch to *project*" and "go back" still work while Claude works.
 - **Stop Claude:** while it works, say "**stop**" ("Claude, stop" in wake mode) or tap **Stop
   Claude**. That presses Escape in its terminal pane, the same as at the desk. It works for
   sessions in iTerm2, not for the desktop app.
@@ -229,6 +229,8 @@ How it behaves:
 | It ignores me in wake mode | Say **"Hey Claude, …"**. `voice listen status` shows what it heard. |
 | No voice at all | `voice status`: is it on for this session? `voice session` turns it on. Were the hooks registered (step 4a), and was Claude Code restarted? |
 | `voice: command not found` | Step 4b (PATH). |
+| The Talk page says "NOT SENT: no Claude session is listening" | In the desktop app the session only hears the page while it waits for it: type `/voice-talk` (or `/voice-app`) in that session. In iTerm: Claude must be running in a pane. |
+| Talk server says "phones: off" | Run `voice talk setup` in a Terminal tab. A server that is already running opens the phone address by itself a few seconds later. |
 | `/voice-app` says "busy" | The terminal listener owns the mic: run `voice listen off`. |
 | Something else | Run `./install.sh --check` and open an issue with its output. |
 

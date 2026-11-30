@@ -56,6 +56,21 @@ KMODELS=(
 
 [[ $(uname) == Darwin ]] || { echo "voiceLoop is macOS-only (say, afplay, iTerm)." >&2; exit 1; }
 (( CHECK )) && echo "voiceLoop: checking only (nothing will be changed)" || echo "voiceLoop: installing"
+# One installer at a time: two at once (e.g. one in the app's ! prompt, one run by Claude)
+# clashed on brew's locks and raced on the same model .part files, and still printed ok.
+LOCK=$SHARE/.install.lock
+if (( ! CHECK )); then
+  mkdir -p "$SHARE"
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    other=$(cat "$LOCK/pid" 2>/dev/null)
+    if [[ -n $other ]] && kill -0 "$other" 2>/dev/null; then
+      echo "Another ./install.sh is running (pid $other). Let it finish, then run this again." >&2; exit 1
+    fi
+    rm -rf "$LOCK"; mkdir "$LOCK" || { echo "Cannot create $LOCK" >&2; exit 1; }   # a stale lock
+  fi
+  echo $$ > "$LOCK/pid"
+  trap 'rm -rf "$LOCK"' EXIT
+fi
 
 step "1. Tools (Homebrew)"
 if ! command -v brew >/dev/null; then
@@ -95,8 +110,10 @@ elif do_ mkdir -p "$HOME/.local/bin" && do_ ln -sfn "$HOOKS/voice-speak.py" "$li
 else fail "$link missing or wrong"; fi
 # Check the user's LOGIN shell, not ours: run from Claude Code, ~/.local/bin is on our PATH
 # even when no startup file adds it, and `voice` is then missing in a normal terminal.
-login_path=$("${SHELL:-/bin/zsh}" -lic 'print -r -- "VLPATH=$PATH" 2>/dev/null || echo "VLPATH=$PATH"' </dev/null 2>/dev/null | sed -n 's/^VLPATH=//p' | tail -1)
-if [[ ":${login_path:-$PATH}:" == *":$HOME/.local/bin:"* ]]; then pass "~/.local/bin is on your login PATH"
+# A clean environment (env -i): `zsh -lic` alone inherits OUR PATH, so it said "ok" while no
+# startup file added ~/.local/bin (found twice on a second Mac).
+login_path=$(env -i HOME="$HOME" USER="${USER:-}" TERM=dumb PATH=/usr/bin:/bin "${SHELL:-/bin/zsh}" -lic 'echo "VLPATH=$PATH"' </dev/null 2>/dev/null | sed -n 's/^VLPATH=//p' | tail -1)
+if [[ ":$login_path:" == *":$HOME/.local/bin:"* ]]; then pass "~/.local/bin is on your login PATH"
 else
   echo "        ~/.local/bin is not on your login shell's PATH: \`voice\` won't be found in a new terminal"
   todo+=("Add ~/.local/bin to your PATH, then open a new terminal window:
@@ -125,7 +142,7 @@ for m in "${want[@]}"; do
   if [[ $have == "$sha" ]]; then pass "$name"; continue; fi
   if (( CHECK )); then fail "$name ${have:+checksum mismatch}${have:-missing} ($f)"; continue; fi
   if fetch "$rel" "$url" && [[ $(shasum -a 256 "$f.part" | awk '{print $1}') == "$sha" ]]; then
-    mv "$f.part" "$f"; pass "$name (fetched, checksum ok)"
+    if mv "$f.part" "$f"; then pass "$name (fetched, checksum ok)"; else fail "$name: could not move it into place"; fi
   else rm -f "$f.part"; fail "$name: download failed or checksum mismatch"; fi
 done
 
@@ -161,6 +178,13 @@ if [[ -f $cfg ]]; then
     todo+=("Your config pins another speech model. To use small.en (more accurate), set:
           jq '.listen.model = \"$SHARE/models/ggml-small.en.bin\"' $cfg > $cfg.new && mv $cfg.new $cfg")
   fi
+  fallback=$(jq -r '.listen.threshold_fallback // false' "$cfg" 2>/dev/null)
+  if [[ -n ${room:-} && $fallback == true ]]; then
+    if (( CHECK )); then todo+=("Your threshold ($cur) is the fallback from an install that could not measure the room: run ./install.sh to measure it.")
+    elif jq --arg t "$thr" '.listen.threshold = $t | del(.listen.threshold_fallback)' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"; then
+      pass "threshold $thr (measured now; was the $cur fallback)"; cur=$thr
+    else rm -f "$cfg.new"; fail "could not update the threshold in $cfg"; fi
+  fi
   if [[ -n ${room:-} ]] && awk -v a="${thr%\%}" -v b="${cur%\%}" 'BEGIN{exit !(a > b)}'; then
     todo+=("Your threshold ($cur) is below what this room needs ($thr): recordings may never end. Set it with:
           jq '.listen.threshold = \"$thr\"' $cfg > $cfg.new && mv $cfg.new $cfg")
@@ -170,13 +194,15 @@ else
   mkdir -p "$(dirname "$cfg")"
   engine=$( (( KOKORO )) && echo kokoro || echo say )
   model=$SHARE/models/ggml-$WHISPER.en.bin
-  jq -n --arg e "$engine" --arg s "$SHARE/sounds" --arg t "$thr" --arg m "$model" '{
+  measured=$( [[ -n ${room:-} ]] && echo true || echo false )
+  jq -n --arg e "$engine" --arg s "$SHARE/sounds" --arg t "$thr" --arg m "$model" --argjson measured "$measured" '{
     engine: $e, kokoro_voice: "bf_emma", voice: "Samantha", rate: 200,
     mode: "first_paragraph", max_chars: 600,
     listen: { threshold: $t, model: $m,
       sounds: { accepted: "Purr", ready: ($s + "/soft-chime.wav"), stopped: "Basso",
                 listening: ($s + "/pluck-one.wav") },
-      sound_volume: 0.3, sound_volumes: { listening: 0.6 } } }' > "$cfg" && pass "config.json written (engine $engine, $( (( KOKORO )) && echo Emma || echo Samantha))"
+      sound_volume: 0.3, sound_volumes: { listening: 0.6 } } }
+    | if $measured then . else .listen.threshold_fallback = true end' > "$cfg" && pass "config.json written (engine $engine, $( (( KOKORO )) && echo Emma || echo Samantha))"
 fi
 
 step "6. Hooks (Stop + UserPromptSubmit + Notification)"

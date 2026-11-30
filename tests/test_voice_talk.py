@@ -671,7 +671,7 @@ class Worker(unittest.TestCase):
             return "Open the settings file."
         t = self.start(stt)
         q = t.subscribe()
-        self.assertEqual(q.get_nowait(), {"type": "state", "state": "idle", "wake": False, "project": "", "build": vt.BUILD, "again": False})
+        self.assertEqual(q.get_nowait(), {"type": "state", "state": "idle", "wake": False, "mac": t.mac, "project": "", "build": vt.BUILD, "again": False})
         t.feed("a", silence(0.3) + tone(0.6) + silence(0.6))
         self.assertEqual(next_event(q, "heard")["text"], "Open the settings file.")
         rate, secs = seen[0]
@@ -905,7 +905,7 @@ class Http(unittest.TestCase):
 
     def test_upload_then_heard_event(self):
         nxt = self.events()
-        self.assertEqual(nxt("state"), {"type": "state", "state": "idle", "wake": True, "project": "", "build": vt.BUILD, "again": False})
+        self.assertEqual(nxt("state"), {"type": "state", "state": "idle", "wake": True, "mac": vt.host_name(), "project": "", "build": vt.BUILD, "again": False})
         pcm = tone(0.6) + silence(0.6)
         for i in range(0, len(pcm), 6400):               # 200 ms per upload, like the page
             self.assertEqual(self.req("POST", "/api/audio?c=test1", pcm[i:i + 6400])[0], 204)
@@ -1285,6 +1285,167 @@ class RealSpeech(unittest.TestCase):
         self.assertIn("capital of france", e["text"].lower())
         self.assertEqual(got, [e["text"]])                  # and exactly that was delivered
 
+
+
+class Fixes20261130(unittest.TestCase):
+    """gallifrey's test report of 2026-11-30."""
+
+    def test_status_names_the_pinned_project_before_the_first_sentence(self):
+        t = make(target=None)
+        t.prefer = "myProject"
+        self.assertEqual(t.status()["project"], "myProject")
+        self.assertEqual(t._state_event()["project"], "myProject")
+
+    def test_nobody_listening_is_a_warning_and_spoken_once_a_minute(self):
+        t = make(target=None)
+        spoken = []
+        t.speak_reply = spoken.append
+        t.live = lambda: True
+        q = t.subscribe()
+        q.get_nowait()                                   # the opening state
+        self.assertEqual(t.heard("Open the settings file.", 100.0)["verdict"], "nowhere")
+        t.nowhere()
+        t.nowhere()
+        notice = next_event(q, "notice")
+        self.assertEqual(notice["level"], "warn")
+        self.assertIn("no Claude session is listening", notice["text"])
+        self.assertEqual(spoken, ["Not sent. No Claude session is listening."])
+
+    def test_nobody_listening_is_not_spoken_on_the_mac(self):
+        t = make(target=None)
+        t.live = lambda: False
+        t.nowhere()
+        self.assertEqual(t.out, [])                      # no "mac says"
+
+    def test_the_macs_own_voice_is_not_a_sentence(self):
+        speaking = threading.Event()
+        speaking.set()
+        t = make(stt=lambda c, w: "The rest is on screen.")
+        t.mac_speaking = speaking.is_set
+        th = threading.Thread(target=t.run, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 3)
+        self.addCleanup(t.close)
+        q = t.subscribe()
+        t.feed("a", tone(0.6) + silence(0.6))           # the phone hears the Mac's reply
+        time.sleep(1.2)
+        speaking.clear()
+        time.sleep(vt.ECHO_TAIL + 0.3)
+        self.assertEqual(t.out, [])
+        t.feed("a", tone(0.6) + silence(0.6))           # after it: the user again
+        self.assertEqual(next_event(q, "heard")["verdict"], "send")
+
+    def test_echo_guard_has_a_tail(self):
+        t = make()
+        t.mac_speaking = lambda: True
+        self.assertTrue(t.echo())
+        t.mac_speaking = lambda: False
+        self.assertTrue(t.echo())                       # the room still rings
+        t.mac_spoke -= vt.ECHO_TAIL + 0.1
+        self.assertFalse(t.echo())
+
+    def test_phone_port_opens_once_setup_made_the_certificate(self):
+        folder = Path(tempfile.mkdtemp(prefix="voiceloop-test-cert-"))
+        cert, key = folder / "c.pem", folder / "k.pem"
+        made = []
+
+        class Fake:
+            def serve_forever(self):
+                pass
+        old = (vt.cert_files, vt.make_tls_server)
+        vt.cert_files = lambda: (cert, key)
+        vt.make_tls_server = lambda talk, port, c, k: made.append(port) or Fake()
+        self.addCleanup(lambda: (setattr(vt, "cert_files", old[0]), setattr(vt, "make_tls_server", old[1])))
+        t = make()
+        self.addCleanup(t.close)
+        servers = ["http"]
+        th = threading.Thread(target=vt.watch_cert, args=(t, servers, 9444, 0.05), daemon=True)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            th.start()
+            time.sleep(0.2)
+            self.assertEqual(made, [])                  # no certificate: nothing opens
+            cert.write_text("c")
+            key.write_text("k")
+            th.join(3)
+        self.assertEqual((made, len(servers)), ([9444], 2))
+        self.assertIn("phones: on now", said.getvalue())
+
+    def test_setup_names_both_missing_tools(self):
+        from unittest import mock
+        with mock.patch.object(vt.shutil, "which", lambda name: None), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(vt.phone_tools(ask=lambda q: "n"))
+        self.assertIn("mkcert and qrencode", err.getvalue())
+        self.assertIn("brew install mkcert qrencode", err.getvalue())
+
+    def test_without_qrencode_setup_goes_on(self):
+        from unittest import mock
+        with mock.patch.object(vt.shutil, "which", lambda name: None if name == "qrencode" else "/x/" + name), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(vt.phone_tools(ask=lambda q: "n"))
+        self.assertIn("without QR codes", err.getvalue())
+
+    def test_pair_says_mkcert_is_missing(self):
+        from unittest import mock
+        with mock.patch.object(vt.shutil, "which", lambda name: None), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(vt.have_cert())
+        self.assertIn("mkcert", err.getvalue())
+
+    def test_every_subcommand_has_help_and_does_nothing_else(self):
+        for sub in vt.SUB_HELP:
+            r = subprocess.run([sys.executable, str(SCRIPT), sub, "--help"], capture_output=True,
+                               text=True, timeout=10, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(r.returncode, 0, (sub, r.stderr))
+            self.assertTrue(r.stdout.startswith("usage: voice talk " + sub), r.stdout)
+
+
+class Missed(unittest.TestCase):
+    """A sentence cut off is announced, not dropped silently (gallifrey, 2026-11-27)."""
+
+    def start(self, stt):
+        t = make(stt=stt)
+        t.speak_reply = lambda text: t.out.append(("page says", text))
+        th = threading.Thread(target=t.run, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 3)
+        self.addCleanup(t.close)
+        return t
+
+    def test_a_reply_arriving_mid_sentence(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        t = self.start(lambda c, w: "Open the settings file.")
+        t.wait_reply = lambda at, sid: gate.wait(5) and None
+        q = t.subscribe()
+        t.feed("a", tone(0.6) + silence(0.6))
+        while next_event(q, "state")["state"] != "thinking":
+            pass
+        time.sleep(0.15)
+        t.feed("a", tone(1.5))                          # "yes" ... and the reply arrives meanwhile
+        time.sleep(0.4)
+        gate.set()
+        self.assertEqual(next_event(q, "heard")["verdict"], "missed")
+        self.assertIn(("page says", vl.MISSED), t.out)
+
+    def test_the_mac_speaking_over_a_sentence(self):
+        speaking = threading.Event()
+        t = self.start(lambda c, w: "Open the settings file.")
+        t.mac_speaking = speaking.is_set
+        q = t.subscribe()
+        for i in range(15):                             # 1.5 s of talking, in real time
+            t.feed("a", tone(0.1))
+            if i == 5:
+                speaking.set()                          # the Mac starts a reply mid-sentence
+            if i == 8:
+                speaking.clear()
+            time.sleep(0.1)
+        self.assertEqual(next_event(q, "heard")["verdict"], "missed")
+        self.assertEqual([o for o in t.out if o[0] == "sess-1"], [])   # nothing was sent
+
+    def test_the_page_names_the_mac(self):
+        t = make()
+        self.assertEqual(t._state_event()["mac"], vt.host_name())
 
 if __name__ == "__main__":
     unittest.main()

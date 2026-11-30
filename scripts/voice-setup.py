@@ -189,6 +189,7 @@ class Setup:
         self.stt = stt or (lambda c, w: vl.clean(vl.transcribe(c, w), c))
         self.say = say or vl.say_local
         self.room = room or vl.measure_room
+        self.voice_peak = 0.0        # loudest speech measured in this setup (0..1): caps the threshold
         self.devices = devices or vl.input_devices
         self.mic_taken = busy or (lambda: "listener" if vl.listener_running() else "phone" if vl.phone_live() else "")
         self.cue = cue or (lambda event: vl.cue(self.cfg, event, block=True))
@@ -223,7 +224,7 @@ class Setup:
     def try_it(self, emit) -> None:
         """Room, then one sentence, then the voice answers. emit(event) feeds the page:
         {"step": room|speak|thinking|speaking}, {"level", "sound"}, {"heard"}, {"done"} or
-        {"error": listener|phone|busy|silent|nothing|notext, ...}."""
+        {"error": listener|phone|busy|silent|adjusted|nothing|notext, ...}."""
         self.touched = time.time()
         taken = self.mic_taken()
         if taken:
@@ -235,10 +236,21 @@ class Setup:
             device = str(self.cfg.get("device") or "")
             emit({"step": "room"})
             room = self.room(1.5, device)
-            if room.get("ok") and room.get("threshold") and room["threshold"] != self.cfg.get("threshold"):
-                self.cfg["threshold"] = self.changes["threshold"] = room["threshold"]   # fits THIS room; saved with the rest
+            if room.get("ok") and room.get("threshold"):
+                # fits THIS room (saved with the rest), but never above the voice of an earlier try
+                pct, _ = vl.fit_threshold(vl._level(room["threshold"]) * 100, self.voice_peak * 100)
+                if f"{pct:g}%" != self.cfg.get("threshold"):
+                    self.cfg["threshold"] = self.changes["threshold"] = f"{pct:g}%"
             emit({"step": "speak"})
             status, pcm, peak = self._capture(emit, 20)
+            self.voice_peak = max(self.voice_peak, peak)
+            # keep the threshold under the voice just measured (found 2026-11-27: a noise spike
+            # in the room check gave 8.2 % while speech peaked at 2.74 %, and nothing was heard)
+            pct, capped = vl.fit_threshold(vl._level(self.cfg["threshold"]) * 100, peak * 100)
+            if capped:
+                self.cfg["threshold"] = self.changes["threshold"] = f"{pct:g}%"
+                if status != "ok":
+                    return emit({"error": "adjusted"})
             if status != "ok":
                 # (almost) pure zeros is what a missing microphone permission looks like
                 return emit({"error": "silent" if max(peak, float(room.get("max") or 0) / 100) < 0.001 else "nothing"})
@@ -593,6 +605,7 @@ $('recheck').onclick = check;
 // --- 2. say something
 const HELP = {
   silent: `<b>The microphone gave pure silence.</b>The app you started this from has no microphone permission yet. Turn it on for that app, then <b>quit and reopen the app</b>: macOS only applies it after a restart.<div class="acts" style="margin-top:10px"><button class="small" id="privacy">Open the microphone settings</button></div>`,
+  adjusted: `<b>Your voice was quieter than the room check expected.</b>I lowered the sensitivity threshold to fit your voice. Try again: it should hear you now.`,
   nothing: `<b>I could hear the room, but no speech.</b>Move closer to the microphone, or raise its input volume, and try again. You have about 20 seconds after the bar starts moving.`,
   notext: `<b>I heard sound, but could not make out words.</b>Try one clear sentence, a little closer to the microphone.`,
   listener: `<b>The microphone is already in use by voiceLoop.</b>Listening is on in a terminal. Say “stop listening” or type <code>voice listen off</code>, then try again.`,

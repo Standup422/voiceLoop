@@ -29,8 +29,10 @@
 #                        [--project <name>] [--cwd <folder>]          run the server
 #          (also as `voice talk …`, e.g. `voice talk pair`)
 #          voice-talk.py setup            make the HTTPS certificate with mkcert (no sudo)
-#          voice-talk.py ca               show a QR code to put this Mac's certificate
+#          voice-talk.py ca [--open]      show a QR code to put this Mac's certificate
 #                                         authority on a phone (once per phone), with the steps
+#          (every subcommand takes --help; setup offers to brew-install mkcert + qrencode;
+#          a server started before setup opens the phone address once the certificate exists)
 #          voice-talk.py pair [--open]    one-time QR code / link that pairs ONE phone
 #                                         (10 minutes; --open shows the QR code in a window)
 #          voice-talk.py qr [--open]      the page's address as a QR code, for a paired phone
@@ -239,6 +241,11 @@ def is_again(text: str) -> bool:
     return any(t == p or (t.endswith(" " + p) and len(t[:-len(p)].split()) <= 2) for p in AGAIN)
 
 
+ECHO_TAIL = 0.6      # seconds after the Mac stops speaking that the phone's audio is still dropped
+NOWHERE = ("Not sent: no Claude session is listening. In the desktop app, run /voice-talk "
+           "(or /voice-app) in the session you want; in iTerm, have Claude running in a pane.")
+
+
 def notice_file(claude_sid: str) -> Path:
     """Written by the Notification hook (voice-speak.py) during a phone turn: one line to
     say on the page while it waits, e.g. that Claude is asking for permission."""
@@ -409,6 +416,11 @@ class Talk:
         self.confirm = None          # (command, target, deadline): a command waiting for a spoken yes
         self.sent = None             # (claude session, when, reply expected): set by a delivery
         self.marked = 0.0
+        self.nowhere_said = 0.0      # when the page last SPOKE "not sent: nobody is listening"
+        self.missed = False          # a sentence was cut off: tell the page once it can listen
+        self.mac = host_name()       # shown large on the page: WHICH Mac this tab talks to
+        self.mac_spoke = 0.0         # when the Mac was last heard speaking (echo guard)
+        self.mac_speaking = vl.speaking   # injectable for the tests
         self.stream = PhoneStream()
         self.lock = threading.Lock()
         self.subs: list = []
@@ -442,8 +454,8 @@ class Talk:
     def _state_event(self) -> dict:
         """Everything the page shows besides the words: state, wake mode, WHICH project it
         is talking to, and the page's build (an old tab reloads itself after an update)."""
-        return {"type": "state", "state": self.state, "wake": self.gate.wake,
-                "project": (self.target or {}).get("project") or "", "build": BUILD,
+        return {"type": "state", "state": self.state, "wake": self.gate.wake, "mac": self.mac,
+                "project": self.project(), "build": BUILD,
                 "again": bool(self.last_reply)}
 
     def set_state(self, state: str) -> None:
@@ -453,9 +465,14 @@ class Talk:
             self.state = state
         self.publish(self._state_event())
 
+    def project(self) -> str:
+        """The project this page talks to: the session found for the last utterance, else
+        the one --project pins (found 2026-11-30: status said "" until the first sentence)."""
+        return (self.target or {}).get("project") or self.prefer
+
     def status(self) -> dict:
         """For a hub card. Never text: no transcript, no reply."""
-        return {"running": True, "project": (self.target or {}).get("project") or "",
+        return {"running": True, "project": self.project(),
                 "paired": 0, "state": self.state, "last_turn_at": int(self.last_turn_at)}
 
     # --- audio in ---------------------------------------------------------------
@@ -651,7 +668,8 @@ class Talk:
         hold (sounds unfinished) | ignore (no wake word) | yes (wake word alone) | stop |
         nowhere (no Claude session to deliver to) | busy (said while Claude was still working:
         not sent; only the stop phrases count then, see _await()) | again (replay the last
-        reply; not sent) | noagain (nothing to replay yet)"""
+        reply; not sent) | noagain (nothing to replay yet) | missed (from tell_missed(): a
+        sentence was cut off by the reply or by the Mac speaking)"""
         if target is False:
             target = self.resolve()
         ask = ""
@@ -691,11 +709,36 @@ class Talk:
             self.stop()
         return event
 
+    def tell_missed(self) -> None:
+        """A sentence was cut off (the reply, or the Mac's voice, began while the user was
+        talking): say so instead of dropping it silently (found 2026-11-27)."""
+        self.missed = False
+        self._tell("missed", "")
+        if self.live():
+            self.speak_reply(vl.MISSED)
+
+    def nowhere(self) -> None:
+        """Nothing was sent because no Claude session is listening. A red line under the
+        words was easy to miss (found 2026-11-30: the page showed "heard" and the user
+        thought Claude had it), so it is a notice, and spoken on the page, once a minute at most."""
+        self.publish({"type": "notice", "level": "warn", "text": NOWHERE})
+        if self.live() and time.time() - self.nowhere_said > 60:
+            self.nowhere_said = time.time()
+            self.speak_reply("Not sent. No Claude session is listening.")
+
     def _interrupted(self) -> bool:
         """capture() asks this every ~90 ms. Also the place where a client that went away is noticed."""
         if self.state == "listening" and not self.live():
             self.set_state("idle")
-        return self.stopped or self.closed or self.again
+        return self.stopped or self.closed or self.again or self.echo()
+
+    def echo(self) -> bool:
+        """True while the Mac is speaking, and for ECHO_TAIL seconds after: what the phone
+        picks up then is the Mac's voice, not the user (found 2026-11-30: the Mac's
+        "The rest is on screen." reached the phone and was delivered as a message)."""
+        if self.mac_speaking():
+            self.mac_spoke = time.time()
+        return time.time() - self.mac_spoke < ECHO_TAIL
 
     def _await(self, sent_at: float, sid: str, wav: str, cwd: str):
         """Wait for the reply, and meanwhile keep listening for TWO things: "stop listening"
@@ -728,6 +771,8 @@ class Talk:
                 continue
             status, pcm = vl.capture(self.stream, self.cfg,
                                      interrupted=lambda: over() or notice_file(sid).exists())
+            if status == "cut" and not (self.stopped or self.closed or self.cancelled):
+                self.missed = True       # the reply arrived while they were talking: say so after it
             if status != "ok" or over():
                 continue
             try:
@@ -758,7 +803,17 @@ class Talk:
                 if self.again:
                     self._replay()
                     continue
+                if self.echo():
+                    self.stream.clear()          # the Mac's voice, not a sentence
+                    time.sleep(0.1)
+                    continue
+                if self.missed:                  # the Mac spoke over a sentence; it is quiet now
+                    self.tell_missed()
+                    self.stream.clear()
+                    continue
                 status, pcm = vl.capture(self.stream, self.cfg, interrupted=self._interrupted)
+                if status == "cut" and self.echo() and not (self.stopped or self.closed):
+                    self.missed = True       # the Mac started speaking over them
                 if status != "ok" or self.stopped or self.closed:
                     continue
                 self.set_state("transcribing")
@@ -766,8 +821,8 @@ class Talk:
                     target = self.resolve()
                     vl.write_wav(wav, pcm)
                     text = self.stt(vl.effective(self.cfg, (target or {}).get("cwd") or self.cwd), wav)
-                    if text:
-                        self.heard(text, time.time(), target)
+                    if text and self.heard(text, time.time(), target)["verdict"] == "nowhere":
+                        self.nowhere()
                 except Exception as e:   # noqa: BLE001  (a failed utterance must not end the server)
                     vl.log(f"talk: utterance failed: {e!r}")
                 sent, self.sent = self.sent, None
@@ -783,6 +838,8 @@ class Talk:
                         if text and not self.stopped:
                             self.last_reply = text
                             self.speak_reply(text)
+                        if self.missed and not self.stopped:
+                            self.tell_missed()
                     except Exception as e:   # noqa: BLE001
                         vl.log(f"talk: the reply failed: {e!r}")
                     self.busy, self.waiting_sid, self.working = False, "", None
@@ -1137,7 +1194,8 @@ PAGE = r"""<!doctype html>
   #mute.on { background: #a33; }
   #act { display: none; margin-top: 10px; background: #345; color: #eee; }
   #act.stop { background: #a33; }
-  #state { font-size: 34px; font-weight: 700; margin: 34px 0 8px; }
+  #mac { font-size: 26px; font-weight: 700; color: #fc6; margin-top: 14px; }
+  #state { font-size: 34px; font-weight: 700; margin: 22px 0 8px; }
   #mode { color: #888; font-size: 14px; min-height: 1.4em; }
   #who { color: #9cf; font-size: 16px; min-height: 1.4em; }
   .bar { height: 22px; background: #333; border-radius: 8px; overflow: hidden; margin: 14px 0; }
@@ -1147,12 +1205,14 @@ PAGE = r"""<!doctype html>
   #heard.nowhere { color: #e88; }
   #heard.hold { color: #cc8; }
   #why { color: #888; font-size: 14px; min-height: 1.4em; }
+  #why.warn { color: #fff; background: #a33; font-size: 18px; font-weight: 700; padding: 12px; border-radius: 10px; margin-top: 10px; }
   #info { color: #666; font-size: 13px; margin-top: 22px; white-space: pre-wrap; }
   #mic { color: #888; font-size: 13px; margin-top: 18px; text-decoration: underline; }
 </style></head><body>
 <button id="go">Tap once to start</button>
 <button id="mute">Mute my mic</button>
 <button id="act"></button>
+<div id="mac"></div>
 <div id="state">&ndash;</div>
 <div id="who"></div>
 <div id="mode"></div>
@@ -1168,10 +1228,11 @@ const CLIENT = Array.from(crypto.getRandomValues(new Uint8Array(9)), b => b.toSt
 const LABEL = { idle: 'Ready', listening: 'Listening', transcribing: 'Got it…', thinking: 'Thinking…', talking: 'Talking', stopped: 'Stopped' };
 const WHY = { send: 'sent to Claude', command: 'command sent', cancelled: 'cancelled', hold: 'sounds unfinished, go on…',
   ignore: 'heard, but ignored (no wake word)', yes: 'Yes?', stop: 'stopped listening',
-  nowhere: 'not sent: no Claude session is active at the desk',
+  nowhere: 'NOT SENT: no Claude session is listening',
   busy: 'not sent: Claude is still working. Say “stop” to interrupt it, “stop listening” to end.',
   interrupt: 'stopped Claude', idle: 'Claude is not working on anything from here',
   cant: 'could not stop Claude: this session has no terminal pane to press Escape in',
+  missed: 'missed that: Claude started talking while you spoke. Say it again.',
   again: 'saying it again', noagain: 'nothing to say again yet: no reply has played since the server started' };
 let ctx = null, stream = null, timer = null, out = [], muted = false, quietUntil = 0, server = 'idle', lost = false, busy = false, info = [];
 let playing = false, source = null, again = false;
@@ -1204,6 +1265,7 @@ function beep(freq, ms, when = 0) {
 }
 const accepted = () => { beep(660, 90); beep(990, 120, 0.1); };
 const cue = { send: accepted, command: accepted, yes: () => beep(880, 120), ask: () => beep(880, 120),
+  missed: () => { beep(330, 120); beep(330, 120, 0.18); },
   stop: () => { beep(440, 120); beep(330, 180, 0.13); }, cancelled: () => beep(330, 180), nowhere: () => beep(220, 300),
   interrupt: () => { beep(440, 120); beep(330, 180, 0.13); }, cant: () => beep(220, 300),
   again: () => beep(880, 120), noagain: () => beep(220, 300), idle: () => beep(220, 300) };
@@ -1240,6 +1302,7 @@ es.onmessage = m => {
   if (e.type === 'state') {
     if (e.build && e.build !== BUILD) { location.reload(); return; }   // the Mac has a newer page
     $('who').textContent = e.project ? 'Talking to: ' + e.project : '';
+    if (e.mac) { $('mac').textContent = 'Mac: ' + e.mac; document.title = 'voiceLoop Talk · ' + e.mac; }
     server = e.state; $('mode').textContent = e.wake ? 'Start with “Claude, …”' : 'Every sentence counts';
     again = !!e.again;
     if (e.state === 'stopped') hush();
@@ -1247,9 +1310,11 @@ es.onmessage = m => {
   }
   if (e.type === 'heard') {
     $('heard').textContent = e.text ? '“' + e.text + '”' : ''; $('heard').className = e.verdict;
-    $('why').textContent = e.ask || WHY[e.verdict] || ''; if (cue[e.verdict]) cue[e.verdict]();
+    $('why').textContent = e.ask || WHY[e.verdict] || ''; $('why').className = e.verdict === 'nowhere' ? 'warn' : '';
+    if (cue[e.verdict]) cue[e.verdict]();
   }
-  if (e.type === 'notice') { $('heard').textContent = ''; $('why').textContent = e.text; }
+  if (e.type === 'notice') { $('why').textContent = e.text; $('why').className = e.level || '';
+    if (!e.level) $('heard').textContent = ''; }
   if (e.type === 'reply') playReply(e);
   if (e.type === 'ready') beep(520, 140);          // your turn
   show();
@@ -1342,11 +1407,50 @@ def qr(text: str, png: str = "") -> bool:
     return subprocess.run(cmd).returncode == 0
 
 
+PHONE_TOOLS = ("mkcert", "qrencode")     # the certificate; the QR codes
+
+
+def phone_tools(ask=input) -> bool:
+    """Both phone tools present, or installed now with the user's yes. (Found 2026-11-30:
+    setup ended on a one-line "mkcert is missing" that was easy to miss, and pair then
+    only said "No certificate yet".) False only when mkcert is still missing: without
+    qrencode everything works, the links are just not QR codes."""
+    missing = [t for t in PHONE_TOOLS if not shutil.which(t)]
+    if not missing:
+        return True
+    cmd = "brew install " + " ".join(missing)
+    print(f"Phones need {' and '.join(missing)}, which {'is' if len(missing) == 1 else 'are'} "
+          f"not installed.", file=sys.stderr)
+    yes = False
+    if shutil.which("brew") and sys.stdin.isatty():
+        try:
+            yes = ask(f"Install now ({cmd})? [Y/n] ").strip().lower() in ("", "y", "yes")
+        except EOFError:
+            pass
+    if yes and subprocess.run(["brew", "install", *missing]).returncode:
+        print(f"brew failed. Run it yourself: {cmd}", file=sys.stderr)
+    if not shutil.which("mkcert"):
+        print(f"Install it, then run voice talk setup again:\n  {cmd}", file=sys.stderr)
+        return False
+    if not shutil.which("qrencode"):
+        print(f"Going on without QR codes (you get links instead). For QR codes: {cmd}", file=sys.stderr)
+    return True
+
+
+def server_running(port: int = 0) -> bool:
+    """Is a Talk server answering on this Mac?"""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://localhost:{port or load_talk_config()['port']}/api/status", timeout=2) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
 def setup_cli() -> int:
     """Make (or keep) the HTTPS certificate for this Mac's names. mkcert creates a local
     certificate authority on first use; nothing here needs sudo."""
-    if not shutil.which("mkcert"):
-        print("mkcert is missing: brew install mkcert, then run this again.", file=sys.stderr)
+    if not phone_tools():
         return 1
     host = host_name()
     if not host:
@@ -1372,10 +1476,12 @@ Next:
   3. Pair a phone (one QR code per phone, valid 10 minutes):          voice talk pair
 The phone's address will be https://{host.lower()}.local:{load_talk_config()['tls_port']}/
 (same Wi-Fi network; if macOS asks whether to allow incoming connections, allow them).""")
+    if server_running():
+        print("The Talk server that is already running opens the phone address within a few seconds.")
     return 0
 
 
-def ca_cli(seconds: int = 600) -> int:
+def ca_cli(window: bool = False, seconds: int = 600) -> int:
     """Serve the certificate authority's PUBLIC certificate over plain HTTP for a few minutes,
     so a phone can fetch it. Never the key. (Plain HTTP, because the phone can't trust our
     HTTPS until it has this file.)"""
@@ -1403,16 +1509,19 @@ def ca_cli(seconds: int = 600) -> int:
             self.end_headers()
             self.wfile.write(pem if ok else b"")
 
+    who = host_name() or "this Mac"
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), CA)
     url = f"http://{ips[0]}:{srv.server_address[1]}/rootCA.pem"
-    print(f"Scan with the phone's camera (or open {url}):\n")
-    qr(url)
+    print("Scan with the phone's camera (or open the link):\n")
+    show_qr(url, "ca.png", window)
     print(f"""
 iPhone / iPad:
-  1. Open the link in Safari and allow the download of the configuration profile.
+  1. Open the link in Safari. It asks to download a configuration profile: that is expected,
+     allow it. The profile is "mkcert development CA" for {who} (this Mac).
   2. Settings > General > VPN & Device Management > install the downloaded profile.
   3. Settings > General > About > Certificate Trust Settings > switch the mkcert certificate ON.
      (Downloading it is not trusting it: step 3 is the one that counts.)
+  4. Done with this QR code: do NOT scan it again. Next, on the Mac: voice talk pair
 Android: Settings > Security > Encryption & credentials > Install a certificate > CA certificate.
 To undo it later, remove the profile / certificate in the same place.
 This only ever sends the PUBLIC certificate. Serving for {seconds // 60} minutes; Ctrl-C ends it sooner.""")
@@ -1434,7 +1543,7 @@ def show_qr(url: str, png_name: str, window: bool) -> None:
     """The QR code in the terminal, the link under it, and (window) the code in a window too:
     a terminal QR code is no use when the output goes to Claude and not to a person."""
     if not qr(url):
-        print("(no QR code: brew install qrencode)")
+        print("No QR code: qrencode is not installed (brew install qrencode). Open this link on the phone instead:")
     print(f"\n{url}\n")
     if window:
         png = str(talk_dir() / png_name)
@@ -1445,7 +1554,8 @@ def show_qr(url: str, png_name: str, window: bool) -> None:
 def have_cert() -> bool:
     cert, key = cert_files()
     if not (cert.exists() and key.exists()):
-        print("No certificate yet: run voice talk setup first.", file=sys.stderr)
+        why = "" if shutil.which("mkcert") else " (and mkcert, which makes it, is not installed)"
+        print(f"No certificate yet{why}: run voice talk setup first.", file=sys.stderr)
         return False
     return True
 
@@ -1482,12 +1592,47 @@ def phones_cli() -> int:
     return 0
 
 
+SUB_HELP = {
+    "setup": "voice talk setup             make the HTTPS certificate with mkcert (no sudo); offers to install mkcert and qrencode",
+    "ca": "voice talk ca [--open]       serve this Mac's certificate authority to a phone for 10 minutes, once per phone\n"
+          "                             (--open shows the QR code in a window)",
+    "pair": "voice talk pair [--open]     one-time QR code that pairs ONE phone (10 minutes)",
+    "qr": "voice talk qr [--open]       the page's address as a QR code, for a paired phone",
+    "phones": "voice talk phones            list paired phones",
+    "unpair": "voice talk unpair <name>|all forget a phone (its token stops working at once)",
+}
+
+
+def watch_cert(talk, servers: list, port: int, every: float = 3.0) -> None:
+    """No certificate at start: open the phone address as soon as `voice talk setup` has
+    made one. (Found 2026-11-30: the server read the certificate only at start, so after
+    setup it had to be restarted before a phone could connect.)"""
+    cert, key = cert_files()
+    while not talk.closed:
+        time.sleep(every)
+        if not (cert.exists() and key.exists()):
+            continue
+        time.sleep(0.5)                  # mkcert writes the key right after the certificate
+        try:
+            tls = make_tls_server(talk, port, cert, key)
+        except (OSError, ssl.SSLError) as e:
+            print(f"  phones: still off ({e})", flush=True)
+            return
+        servers.append(tls)
+        threading.Thread(target=tls.serve_forever, daemon=True).start()
+        print(f"  phones: on now: {phone_url(port=port)}  (pair one with: voice talk pair)", flush=True)
+        return
+
+
 def main() -> int:
     sub = sys.argv[1] if len(sys.argv) > 1 else ""
+    if sub in SUB_HELP and {"-h", "--help"} & set(sys.argv[2:]):
+        print("usage: " + SUB_HELP[sub])
+        return 0
     if sub == "setup":
         return setup_cli()
     if sub == "ca":
-        return ca_cli()
+        return ca_cli("--open" in sys.argv[2:])
     if sub == "pair":
         return pair_cli("--open" in sys.argv[2:])
     if sub == "qr":
@@ -1501,7 +1646,7 @@ def main() -> int:
     cfg, tcfg = vl.load_config(), load_talk_config()
     ap = argparse.ArgumentParser(description="voiceLoop Talk page: a browser or a paired phone as the "
                                              "microphone and speaker of the active Claude session",
-                                 epilog="other commands: setup | ca | pair [--open] | qr [--open] | phones | unpair <name>|all")
+                                 epilog="other commands: setup | ca [--open] | pair [--open] | qr [--open] | phones | unpair <name>|all")
     ap.add_argument("--port", type=int, default=int(tcfg["port"]), help="plain HTTP, this Mac only")
     ap.add_argument("--tls-port", type=int, default=int(tcfg["tls_port"]), help="HTTPS for paired phones")
     ap.add_argument("--local", action="store_true", help="this Mac only, even if a certificate exists")
@@ -1531,6 +1676,8 @@ def main() -> int:
             page_qr = phone_url(port=a.tls_port) if phones() and sys.stdout.isatty() else ""
         except (OSError, ssl.SSLError) as e:
             phone_line = f"phones: off ({e})"
+    if not a.local and len(servers) == 1 and not (cert.exists() and key.exists()):
+        threading.Thread(target=watch_cert, args=(talk, servers, a.tls_port), daemon=True).start()
     for f in vl.tmp_dir().glob("claude-talk.turn.*"):   # turns a previous run was waiting on:
         f.unlink(missing_ok=True)                        # their replies are spoken on the Mac
     threading.Thread(target=talk.run, daemon=True).start()

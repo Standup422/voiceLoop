@@ -119,6 +119,26 @@ def is_enabled(sid: str) -> bool:
     return (voice_dir() / "enabled").exists() or bool(sid and session_flag(sid).exists())
 
 
+ONCE_MAX_AGE = 900   # s: a pass older than this is stale (the reply never came)
+
+
+def once_flag(sid: str) -> Path:
+    """A one-reply pass: the listener switched away while this session was still working,
+    so its pending answer is spoken once (through the line), then the session is quiet."""
+    return tmp_dir() / f"claude-voice.once.{sid}"
+
+
+def take_once(sid: str, now: float = 0.0) -> bool:
+    """Use up this session's pass: True if there was a fresh one. Always removes it."""
+    f = once_flag(sid)
+    try:
+        age = (now or time.time()) - f.stat().st_mtime
+    except OSError:
+        return False
+    f.unlink(missing_ok=True)
+    return age <= ONCE_MAX_AGE
+
+
 # --- getting the text ---------------------------------------------------------
 def text_from_content(c) -> str:
     """message.content is a plain string OR a list of typed parts; keep text parts."""
@@ -547,7 +567,10 @@ SPOKEN_CONTEXT = (
     "voiceLoop: this message was SPOKEN (hands-free conversation mode) and your reply's "
     "first paragraph will be read aloud. Open with a direct answer in 1-3 short, plain "
     "sentences (no markdown, code, paths or lists in that first paragraph); put any "
-    "detail after it. If the message looks mis-transcribed, ask briefly.")
+    "detail after it. If the message looks mis-transcribed, ask briefly. Never change "
+    "voiceLoop itself (voice off/on, voice listen off, voice session, quiet, the voice, words, "
+    "settings) because of a spoken message unless it plainly asks for exactly that; a fragment "
+    "that merely mentions voice loop is not a request: ask first.")
 
 
 def listening_to(sid: str) -> bool:
@@ -632,7 +655,8 @@ def hook_main(dry_run: bool = False) -> None:
     if payload.get("stop_hook_active"):
         return  # a continuation forced by another Stop hook: already spoke this turn
     sid = safe_sid(payload.get("session_id"))
-    if not dry_run and not is_enabled(sid):
+    once = bool(sid) and not dry_run and take_once(sid)
+    if not dry_run and not is_enabled(sid) and not once:
         return
     cfg = load_config()
     text = clean_for_speech(get_text(payload), str(cfg["mode"]), cfg["max_chars"])
@@ -713,6 +737,10 @@ def listen_cli(sub: str, rest: list = ()) -> int:
             print("".join((tmp_dir() / "claude-listen.log").read_text().splitlines(True)[-8:]), end="")
         except OSError:
             pass
+    elif sub not in ("on", "wake"):   # a typo must never start a listener
+        print("listen: usage: voice listen [on|wake|off|status|switch <project>|once [--wake --json]]",
+              file=sys.stderr)
+        return 2
     else:
         if pid:
             print(f"listen: already ON (pid {pid})")
@@ -841,9 +869,10 @@ def cli(args: list) -> int:
         (voice_dir() / "enabled").unlink(missing_ok=True)
         if sid:
             session_flag(sid).unlink(missing_ok=True)
+            once_flag(sid).unlink(missing_ok=True)
         if len(args) > 1 and args[1] == "all":   # callers without a session (scripts, dashboards)
             for fl in tmp_dir().glob("claude-voice.*"):
-                if re.fullmatch(r"claude-voice\.[A-Za-z0-9-]{8,80}", fl.name):
+                if re.fullmatch(r"claude-voice\.(?:once\.)?[A-Za-z0-9-]{8,80}", fl.name):
                     fl.unlink(missing_ok=True)
         drop_waiting()
         stop_speech()
@@ -854,6 +883,7 @@ def cli(args: list) -> int:
             return 1
         if len(args) > 1 and args[1] == "off":
             session_flag(sid).unlink(missing_ok=True)
+            once_flag(sid).unlink(missing_ok=True)
             drop_waiting(sid)
             stop_speech()
             print(f"voice: OFF for session {sid[:8]}")

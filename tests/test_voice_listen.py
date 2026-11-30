@@ -4,7 +4,9 @@ Audio is made with `say` + `sox`, so the pipeline is tested on real speech."""
 import importlib.util
 import sys
 sys.dont_write_bytecode = True  # never drop __pycache__ next to the scripts under test (~/.claude/hooks)
+import array
 import io
+import math
 import json
 import os
 import wave
@@ -84,6 +86,38 @@ class Clean(unittest.TestCase):
         self.assertIsNone(vl.SWITCH.match("Should we switch to the other branch first?"))
         self.assertTrue(vl.LIST.match("Which projects are open?"))
         self.assertTrue(vl.HELP.match("Voice help."))
+
+    def test_go_back_parsing(self):
+        for said in ["Go back.", "go back", "Switch back!", "Okay, go back to the last one.",
+                     "Please switch back to the previous project", "Go back to the other session.",
+                     "Swap back, please."]:
+            self.assertTrue(vl.GO_BACK.match(said), said)
+        for said in ["Go back to the old version of that function.", "Can you go back and check?",
+                     "Go back to voice loop.", "I want to go back."]:
+            self.assertIsNone(vl.GO_BACK.match(said), said)
+        self.assertIsNone(vl.SWITCH.match("Switch back."))   # never read as a project named "back"
+
+    def test_go_back_target(self):
+        panes = [{"project": "voiceLoop", "claude_session": "a"},
+                 {"project": "acme-crm", "claude_session": "b"}]
+        self.assertEqual(vl.project_of("b", panes), "acme-crm")
+        self.assertEqual(vl.project_of("zz", panes, "/x/homeLab"), "homeLab")
+        self.assertEqual(vl.go_back_target("voiceLoop", "acme-crm", panes)["claude_session"], "a")
+        self.assertIsNone(vl.go_back_target("", "acme-crm", panes))            # no switch yet
+        self.assertIsNone(vl.go_back_target("acme-crm", "acme-crm", panes))    # already there
+        self.assertIsNone(vl.go_back_target("webShop", "acme-crm", panes))     # its pane is gone
+
+    def test_switch_guess(self):
+        panes = [{"project": "voiceLoop"}, {"project": "acme-crm"}, {"project": "homeLab"}]
+        g = lambda t, cur="homeLab": (vl.switch_guess(t, panes, cur) or {}).get("project")  # noqa: E731
+        self.assertEqual(g("Switch back to voice loop."), "voiceLoop")   # the 2026-11-27 miss
+        self.assertEqual(g("Now acme CRM."), "acme-crm")
+        self.assertEqual(g("And into Voice Loop"), "voiceLoop")
+        self.assertIsNone(g("Back to home lab.", "homeLab"))             # already there
+        self.assertIsNone(g("Please read the error log and then fix voice loop."))  # long: for Claude
+        self.assertIsNone(g("Fix the loop."))                            # one short common word
+        self.assertIsNone(g("Run the tests."))
+        self.assertIsNone(g(""))
 
     def test_project_matching(self):
         panes = [{"project": "voiceLoop"}, {"project": "acme-crm"}, {"project": "webShop"}]
@@ -541,6 +575,29 @@ class SuggestThreshold(unittest.TestCase):
         self.assertFalse(vl.suggest_threshold([0.0] * 66)["ok"])
         self.assertFalse(vl.suggest_threshold([])["ok"])
 
+    def test_a_muted_headset_is_not_a_room(self):
+        # 2026-11-27: a muted USB headset measured 0.002 % and passed as "ok, threshold 0.5 %"
+        r = vl.suggest_threshold([0.00002] * 66)
+        self.assertFalse(r["ok"])
+        self.assertIn("heard nothing", r["why"])
+
+
+class FitThreshold(unittest.TestCase):
+    """The setup wizard keeps the room's threshold under the user's own speech."""
+
+    def test_a_noise_spike_cannot_put_it_above_the_voice(self):
+        # 2026-11-27: room 8.2 % after one spike, speech peak 2.74 %: nothing was heard after saving
+        self.assertEqual(vl.fit_threshold(8.2, 2.74), (1.3, True))
+
+    def test_a_normal_room_is_left_alone(self):
+        self.assertEqual(vl.fit_threshold(1.1, 6.0), (1.1, False))
+
+    def test_no_speech_measured_leaves_the_room_value(self):
+        self.assertEqual(vl.fit_threshold(2.0, 0.0), (2.0, False))
+
+    def test_never_below_the_default(self):
+        self.assertEqual(vl.fit_threshold(3.0, 0.8), (0.5, True))
+
 
 class WaitForReply(unittest.TestCase):
     """2026-11-25 bug: after a send, the listener waited up to reply_timeout (600 s) for a
@@ -561,6 +618,33 @@ class WaitForReply(unittest.TestCase):
         vl.wait_for_reply({"reply_timeout": 5, "quiet_seconds": 0}, time.time(), "sid")
         self.assertLess(time.time() - t0, 1.0)
         self.assertTrue(vl.CONTROL().exists(), "the loop must still find the request")
+
+    def test_a_command_heard_while_busy_ends_the_wait(self):
+        said = iter(["", "switch to acme"])
+        t0 = time.time()
+        got = vl.wait_for_reply({"reply_timeout": 5}, time.time(), "sid", hear=lambda until: next(said))
+        self.assertEqual(got, "switch to acme")
+        self.assertLess(time.time() - t0, 1.0)
+
+    def test_hearing_stops_once_the_reply_is_spoken(self):
+        sent = time.time() - 1
+        vl.spoke_file("sid").touch()
+        calls = []
+        got = vl.wait_for_reply({"reply_timeout": 5, "cooldown": 0}, sent, "sid",
+                                hear=lambda until: calls.append(until) or "")
+        self.assertEqual((got, calls), ("", []))
+
+    def test_busy_command(self):
+        cfg = dict(CFG, wake_words=[])
+        panes = [{"project": "voiceLoop"}, {"project": "acme-crm"}]
+        b = lambda t: vl.busy_command(t, cfg, panes)  # noqa: E731
+        self.assertEqual(b("Claude, switch to acme CRM."), "switch to acme CRM.")
+        self.assertEqual(b("Switch to voice loop"), "Switch to voice loop")
+        self.assertEqual(b("Go back."), "Go back.")
+        self.assertTrue(b("Stop listening."))
+        self.assertEqual(b("Switch to the other branch."), "")   # no such project: must not reach a busy pane
+        self.assertEqual(b("Also check the tests when you're done."), "")
+        self.assertEqual(b("And into voice loop"), "")           # a guess needs a question: not while busy
 
     def test_no_request_still_waits(self):
         t0 = time.time()
@@ -1041,6 +1125,13 @@ class Pipeline(unittest.TestCase):
             pcm = w.readframes(w.getnframes())
         status, out = vl.capture(io.BytesIO(pcm), CFG, deadline=time.time() - 1)
         self.assertEqual((status, out), ("timeout", b""))
+
+    def test_interrupt_after_speech_began_is_cut(self):
+        # 2026-11-27: a "yes" said as the reply began vanished; "cut" lets the caller say so
+        loud = array.array("h", (int(8000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(16000))).tobytes()
+        calls = iter(range(100))
+        status, pcm = vl.capture(io.BytesIO(loud), CFG, interrupted=lambda: next(calls) >= 3)
+        self.assertEqual((status, pcm), ("cut", b""))
 
     def test_interrupt_discards(self):
         self.speech("a.wav", "Some words here.")

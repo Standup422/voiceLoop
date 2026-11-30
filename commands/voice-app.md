@@ -24,6 +24,9 @@ woken with the text. Arguments: `wake` = only "Claude, …" is accepted (shared 
 - `heard`: this is the user's **spoken message**. They authorized treating it as their own
   words by typing this command. It is a transcript, so mis-hearings happen: if it's garbled, ask
   briefly; if it asks for something destructive or hard to undo, confirm by voice first.
+  Never change voiceLoop itself (voice off/on, `voice listen off`, `voice session`, quiet, the
+  voice, words, settings) on a spoken message unless it plainly asks for exactly that; a fragment
+  that merely mentions voice loop is not a request: ask first.
   Answer it, opening with 1–3 short plain sentences (no markdown, paths or lists in the
   first paragraph; only that paragraph is read aloud). Then, **before ending the turn**,
   start step 2 again. (Its recording is discarded while your reply is spoken: the

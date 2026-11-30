@@ -69,9 +69,13 @@ record ─► transcribe ─► clean + decide ─► type into the pane ─► 
   **Silero VAD**. `./install.sh --whisper=base` uses the smaller, faster `base.en` instead. The VAD drops
   non-speech, which stops Whisper inventing words from silence. A stop list catches the classic
   inventions ("thanks for watching").
-- **Half-duplex:** the mic is closed while Claude thinks and speaks. A recording is also thrown
+- **Half-duplex:** nothing is sent while Claude thinks and speaks. While Claude thinks, the mic
+  still listens for three local commands, "switch to *project*" (an open one), "go back" and "stop
+  listening"; everything else is dropped, and speech longer than five seconds isn't even
+  transcribed. While the reply plays, the mic is closed. A recording is also thrown
   away if speech starts while it's running. Otherwise it would transcribe Claude's own voice and send it
-  back.
+  back. If you were already talking when that happened, you hear "Missed that. Say it
+  again." once the reply ends.
 - **Thinking pauses:** text ending in "and", "so", "because", "um" … is held and joined to what
   you say next.
 - **Sending:** AppleScript `write text` into the target iTerm session by its unique id, then a
@@ -92,7 +96,16 @@ followed by punctuation, so "Pod racing is fun" stays an ordinary sentence.
 
 ### Local commands (never sent to Claude)
 
-"switch to *project*", "which projects", "voice help", "stop listening".
+"switch to *project*", "go back" (or "switch back": the project you were on before the last
+switch), "which projects", "voice help", "stop listening".
+
+A short sentence (six words at most) that ends in the name of another open project, like
+"back to voice loop", is probably a misheard switch, so it asks: "Switch to voiceLoop? Say yes."
+Yes switches; anything else sends your sentence to Claude as you said it.
+
+The voice follows the mic: the session you leave goes quiet. If it was still working on your
+last message, that one answer is still spoken when it comes (a one-reply pass,
+`$TMPDIR/claude-voice.once.<session>`, valid 15 minutes), waiting its turn behind any other speech.
 
 ### Spoken slash commands, on purpose
 
@@ -282,6 +295,10 @@ page: state, what was heard                    <--events- (server-sent events)
 - **Half-duplex.** Nothing is sent while Claude works or while the reply plays. While Claude
   works the page still listens for two things, "stop listening" and "stop"; anything else is
   shown as "Claude is still working" and dropped, so talk in the room can't queue up messages.
+  If you were in the middle of a sentence when the reply (or the Mac's voice) began, the page
+  says "Missed that. Say it again." after the reply instead of dropping it silently. The page
+  also ignores what it hears while the Mac itself is speaking, so the Mac's reply is not sent
+  back as your message.
 - **Stop Claude.** "Stop" as a whole utterance ("Claude, stop" in wake mode), or the page's
   button, presses Escape in the pane Claude is working in. It can only interrupt: one fixed key,
   never text, only while the page waits for a reply, and only into a pane that still runs

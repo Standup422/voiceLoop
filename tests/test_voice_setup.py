@@ -170,6 +170,16 @@ class SaySomething(unittest.TestCase):
         s = make(audio=quiet, room={"ok": True, "median": 0.1, "max": 0.2, "threshold": "0.5%"})
         self.assertEqual(self.run_try(s)[-1], {"error": "nothing"})
 
+    def test_a_threshold_above_the_voice_is_lowered_and_the_retry_hears_it(self):
+        # 2026-11-27: a noise spike in the room check gave 8.2 %; speech peaked at 2.74 %
+        soft = silence(0.3) + tone(0.8, amp=1250) + silence(0.6)       # ~2.7 % RMS
+        s = make(audio=soft, room={"ok": True, "median": 0.4, "max": 12.5, "threshold": "8.2%"})
+        self.assertEqual(self.run_try(s)[-1], {"error": "adjusted"})
+        self.assertEqual(s.cfg["threshold"], "1.3%")
+        s.events.clear()
+        self.assertEqual(self.run_try(s)[-1], {"done": True})          # the room check again: still capped
+        self.assertEqual(s.pending()["threshold"], "1.3%")
+
     def test_sound_without_words(self):
         self.assertEqual(self.run_try(make(heard=""))[-1], {"error": "notext"})
 

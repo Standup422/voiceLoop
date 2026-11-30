@@ -365,14 +365,21 @@ def _threshold(cfg: dict) -> float:
     return base
 
 
+SILENT = 0.0001   # 0.01 % RMS (-80 dBFS): below any real room; a quiet mic's floor is ~0.1 %
+
+
 def suggest_threshold(levels: list) -> dict:
     """Room noise (RMS per 30 ms frame, 0..1) -> a threshold safely above it.
     Rule: max(0.5 %, 2.5 x median, 2 x the 95th percentile), rounded UP to 0.1 %.
     A quiet laptop mic (median 0.43 %, max 0.55 %) gets 1.1 %; under the 0.5 %
     default its recordings never ended, and that room's peak rose to 0.70 % within
-    10 minutes, so the margin is generous (speech is typically 2-10 %). All zeros = no signal (permission?)."""
-    if not levels or max(levels) == 0:
-        return {"ok": False, "why": "no signal: the mic gave digital silence (Microphone permission?)"}
+    10 minutes, so the margin is generous (speech is typically 2-10 %). All zeros = no signal (permission?).
+    Under SILENT is no room either (found 2026-11-27: a muted USB headset measured 0.002 %
+    and passed as "ok, threshold 0.5 %")."""
+    if not levels or max(levels) < SILENT:
+        return {"ok": False, "why": "heard nothing: the mic gave (almost) digital silence"
+                + (f" (peak {max(levels) * 100:.3f}%)" if levels else "")
+                + ". Check the input device, its mute switch, and Microphone permission"}
     v = sorted(levels)
     med, p95 = v[len(v) // 2], v[min(len(v) - 1, int(len(v) * 0.95))]
     pct = max(0.5, 2.5 * med * 100, 2 * p95 * 100)
@@ -433,7 +440,22 @@ def measure_room(secs: float = 2.0, device: str = "") -> dict:
         log(f"mic {device!r} not available; measuring the default input")
         return measure_room(secs)
     data, n = p.stdout, FRAME * 2
-    return suggest_threshold([_rms(data[i:i + n]) for i in range(0, len(data) - n + 1, n)])
+    r = suggest_threshold([_rms(data[i:i + n]) for i in range(0, len(data) - n + 1, n)])
+    if not r["ok"]:
+        r["why"] += f" (current input: {device or input_device() or 'unknown'})."
+    return r
+
+
+def fit_threshold(room_pct: float, speech_peak_pct: float):
+    """The room's suggested threshold, kept under the user's own speech. Returns
+    (threshold %, capped?). A threshold above half the speech peak drops most of a
+    sentence (found 2026-11-27: one noise spike during the room check gave 8.2 % while the
+    user's speech peaked at 2.74 %; nothing was heard after that). speech_peak_pct <= 0.5
+    means "no speech measured": the room value stands."""
+    if speech_peak_pct <= 0.5:
+        return room_pct, False
+    cap = max(0.5, math.floor(speech_peak_pct / 2 * 10) / 10)
+    return (cap, True) if room_pct > cap else (room_pct, False)
 
 
 def capture(stream, cfg: dict, interrupted=lambda: False, deadline: float = 0.0):
@@ -443,7 +465,10 @@ def capture(stream, cfg: dict, interrupted=lambda: False, deadline: float = 0.0)
     silence effect drops it: "What happens" came out as "weapons"). Stop: after
     `silence_seconds` below the threshold, or `max_seconds`.
     `deadline` (epoch s): give up with "timeout" if nobody has started talking by then.
-    Returns ("ok", pcm) | ("spoke", b"") | ("timeout", b"") | ("fail", b"")."""
+    Returns ("ok", pcm) | ("spoke", b"") | ("cut", b"") | ("timeout", b"") | ("fail", b"").
+    "cut" = interrupted AFTER someone had started talking: that sentence is lost, and the
+    caller should say so (found 2026-11-27: a "yes" said just as the reply began vanished
+    and the user had to ask "did you hear me?"). "spoke" = interrupted before any speech."""
     thr = _threshold(cfg)
     pre = collections.deque(maxlen=max(1, int(float(cfg["preroll"]) / FRAME_S)))
     start_need = max(1, int(0.1 / FRAME_S))
@@ -458,7 +483,7 @@ def capture(stream, cfg: dict, interrupted=lambda: False, deadline: float = 0.0)
         n += 1
         if n % 3 == 0:
             if interrupted():
-                return "spoke", b""
+                return ("spoke" if out is None else "cut"), b""
             if out is None and deadline and time.time() > deadline:
                 return "timeout", b""
         level = _rms(frame)
@@ -483,9 +508,9 @@ def write_wav(path: str, pcm: bytes) -> None:
 
 
 def record(cfg: dict, wav: str, deadline: float = 0.0, also=lambda: False) -> str:
-    """Mic -> capture() -> wav. Returns "ok", "fail", or "spoke": TTS started while
+    """Mic -> capture() -> wav. Returns "ok", "fail", or "spoke"/"cut": TTS started while
     the mic was open (e.g. the reply to something typed), so the recording is
-    discarded. Otherwise we'd transcribe Samantha and send her words back to Claude.
+    discarded ("cut": the user was already talking; see MISSED). Otherwise we'd transcribe Samantha and send her words back to Claude.
     `also`: one more reason to drop the recording (the Talk page took over as the mic)."""
     device = str(cfg.get("device") or "")
     p = subprocess.Popen(rec_cmd(device), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -506,6 +531,9 @@ def record(cfg: dict, wav: str, deadline: float = 0.0, also=lambda: False) -> st
     if status == "ok":
         write_wav(wav, pcm)
     return status
+
+
+MISSED = "Missed that. Say it again."   # a sentence cut off by Claude starting to speak
 
 
 def wait_quiet(cfg: dict) -> None:
@@ -766,37 +794,77 @@ def speech_on(claude_sid: str) -> bool:
         claude_sid and (tmp_dir() / f"claude-voice.{claude_sid}").exists())
 
 
-def wait_for_reply(cfg: dict, sent_at: float, claude_sid: str = "") -> None:
-    """Half-duplex: keep the mic closed until Claude's reply has been spoken.
+def wait_for_reply(cfg: dict, sent_at: float, claude_sid: str = "", hear=None) -> str:
+    """Half-duplex: nothing is SENT until Claude's reply has been spoken.
     voice-speak.py touches spoke_file(<session>) when it starts speaking that session's
     reply; then we wait for the speech process to exit. Per session since 2026-11-25:
-    with one shared file, ANOTHER voiced session's reply ended this wait early."""
+    with one shared file, ANOTHER voiced session's reply ended this wait early.
+    `hear(until)`: listen meanwhile for a local command (see busy_command); a non-empty
+    result ends the wait and is returned, so "switch to" works while Claude is busy."""
     deadline = time.time() + float(cfg["reply_timeout"])
     while time.time() < deadline:
         if not speech_on(claude_sid):
-            return   # speaking was turned off (e.g. by `voice off all`): no reply will be spoken
+            return ""   # speaking was turned off (e.g. by `voice off all`): no reply will be spoken
         if CONTROL().exists():
             log("control request pending; stopped waiting for the reply")
-            return   # a switch/stop request (CLI or dashboard) beats waiting for an old reply
+            return ""   # a switch/stop request (CLI or dashboard) beats waiting for an old reply
         try:
             if spoke_file(claude_sid).stat().st_mtime > sent_at:
                 break
         except OSError:
             pass
-        time.sleep(0.25)
+        said = hear(min(deadline, time.time() + 2.0)) if hear else ""
+        if said:
+            return said
+        if not hear:
+            time.sleep(0.25)
     else:
         log("no spoken reply before timeout; listening again")
-        return
+        return ""
     wait_quiet(cfg)
+    return ""
+
+
+BUSY_MAX_SECONDS = 5   # a local command is short; longer speech while Claude works is dropped unheard
+
+
+def busy_command(text: str, cfg: dict, panes: list) -> str:
+    """While Claude works, only local commands count: "stop listening", "go back", and
+    "switch to" an OPEN project (an unknown name would fall through to Claude, typed into
+    a busy pane). Returns the command sentence (wake word removed) or "" = drop it."""
+    t = strip_wake(text, cfg.get("wake_words") or ())[0].strip()
+    if is_stop(t, cfg) or GO_BACK.match(t):
+        return t
+    m = SWITCH.match(t)
+    return t if m and match_project(m.group(1), panes) else ""
 
 
 # --- local voice commands (never sent to Claude) -----------------------------------
 SWITCH = re.compile(r"^(?:ok(?:ay)?,?\s+|please\s+)?switch(?:\s+over)?\s+to\s+(?:the\s+)?"
                     r"(?:project\s+)?(.+?)(?:\s+project)?[\s.!?]*$", re.I)
+# "go back" / "switch back": return to the project the mic was on before the last switch.
+# The WHOLE sentence must be the command ("go back to the old version" is for Claude).
+GO_BACK = re.compile(r"^(?:ok(?:ay)?,?\s+|please\s+)?(?:go|switch|swap)\s+back"
+                     r"(?:\s+to\s+(?:the\s+)?(?:last|previous|other)(?:\s+(?:one|project|session))?)?"
+                     r"(?:,?\s+please)?[\s.!?]*$", re.I)
 LIST = re.compile(r"^(?:which|what|list)(?:\s+the)?\s+projects?\b", re.I)
 HELP = re.compile(r"^voice\s+help\b", re.I)
-HELP_TEXT = ("Say: switch to, and a project name. Which projects. Command, and a command name. "
+HELP_TEXT = ("Say: switch to, and a project name. Go back. Which projects. Command, and a command name. "
              "Or stop listening. Anything else goes to Claude.")
+
+
+def project_of(claude_sid: str, panes: list, cwd: str = "") -> str:
+    """The project name of the session we talk to ('' if unknown)."""
+    hit = next((p for p in panes if p.get("claude_session") == claude_sid), None)
+    return hit["project"] if hit else (Path(cwd).name if cwd else "")
+
+
+def go_back_target(previous: str, current: str, panes: list):
+    """Where "go back" leads: the newest pane of the previous project, or None when
+    there is no previous project, it is the current one, or it has no open pane."""
+    if not previous or norm(previous) == norm(current):
+        return None
+    return next((p for p in panes if norm(p.get("project", "")) == norm(previous)), None)
 
 # Spoken slash commands, on purpose: a trigger word ("command" / "slash") + an allowlist
 # (cfg["commands"]) + an optional spoken yes. A stray "/" in a transcript never runs
@@ -890,6 +958,27 @@ def match_project(spoken: str, panes: list):
     names = {norm(p["project"]): p for p in panes}
     hit = difflib.get_close_matches(norm(spoken), list(names), n=1, cutoff=0.75)
     return names[hit[0]] if hit else None
+
+
+GUESS_MAX_WORDS = 6
+
+
+def switch_guess(text: str, panes: list, current: str = ""):
+    """A short sentence that ENDS in another open project's name ("back to voice loop",
+    "now acme CRM") was probably a misheard switch: return that pane, so the listener can
+    ask "Switch to X? Say yes." Long sentences, the current project and names shorter
+    than four letters never count. None if nothing fits."""
+    words = re.sub(r"[^A-Za-z0-9' -]", " ", text).split()
+    if not words or len(words) > GUESS_MAX_WORDS:
+        return None
+    others = [p for p in panes if norm(p.get("project", "")) != norm(current)]
+    for n in (3, 2, 1):
+        tail = " ".join(words[-n:])
+        if len(words) >= n and len(norm(tail)) >= 4:
+            hit = match_project(tail, others)
+            if hit:
+                return hit
+    return None
 
 
 def cue(cfg: dict, event: str, block: bool = False) -> None:
@@ -1043,11 +1132,13 @@ def _listen_once(cfg: dict, timeout: float, wake: bool, cwd: str, rec, stt, clau
             if r == "fail":
                 log("app mode: recording failed (does this app have Microphone permission?)")
                 return {"status": "fail", "heard": ""}
-            if r == "spoke" and (phone_live() or from_phone()):
+            if r in ("spoke", "cut") and (phone_live() or from_phone()):
                 continue           # not our reply: the phone took over; handled at the loop top
-            if r == "spoke":
+            if r in ("spoke", "cut"):
                 log("app mode: our own reply started; recording discarded")
                 wait_quiet(cfg)
+                if r == "cut":
+                    say_local(MISSED)
                 gate.replied(time.time())
                 cue(cfg, "ready", block=True)
                 continue
@@ -1245,12 +1336,25 @@ def run_setup(cfg: dict) -> int:
     h("2/6  Room noise")
     pause("  Press Enter, then stay quiet for 2 seconds…")
     room = measure_room(2, str(cfg.get("device") or ""))
+    speech = peak * 100
+    if room.get("ok") and fit_threshold(_level(room["threshold"]) * 100, speech)[1]:
+        print(f"  The room measured {room['threshold']}, louder than half your voice ({speech:.2f}%):"
+              " a noise during the check?")
+        pause("  Press Enter, then stay quiet for 2 seconds once more…")
+        again = measure_room(2, str(cfg.get("device") or ""))
+        if again.get("ok") and _level(again["threshold"]) < _level(room["threshold"]):
+            room = again
     if room.get("ok"):
-        print(f"  Room: median {room['median']}%, peak {room['max']}%. Suggested threshold {room['threshold']}"
+        pct, capped = fit_threshold(_level(room["threshold"]) * 100, speech)
+        suggested = f"{pct:g}%"
+        print(f"  Room: median {room['median']}%, peak {room['max']}%. Suggested threshold {suggested}"
               f" (now {cfg['threshold']}).")
-        if room["threshold"] != cfg["threshold"] and ask("  Use the suggested threshold?"):
-            changes["threshold"] = room["threshold"]
-            cfg["threshold"] = room["threshold"]
+        if capped:
+            print(f"  (The room alone asked for {room['threshold']}; kept at half your speech peak so you are"
+                  " still heard. If recordings never end, the room is too loud for this mic: move closer.)")
+        if suggested != cfg["threshold"] and ask("  Use the suggested threshold?"):
+            changes["threshold"] = suggested
+            cfg["threshold"] = suggested
     else:
         print(f"  {room.get('why')}")
 
@@ -1323,6 +1427,11 @@ def run_setup(cfg: dict) -> int:
           "  Commands: \"command <name>\" for: " + ", ".join(cfg["commands"]) + "\n"
           "  Terminal: voice stop · voice off all · voice listen status · voice status")
 
+    if "threshold" in changes and not any(heard):
+        # the wake-word step recorded with the new threshold and heard nothing: it is
+        # probably too high, and saving it would leave voiceLoop deaf (found 2026-11-27)
+        print(f"\nThe wake-word step heard nothing with threshold {changes.pop('threshold')}: not saving it."
+              "\nCheck the mic (step 1) and run voice setup again.")
     if not changes:
         print("\nNo changes to save.")
         return 0
@@ -1352,18 +1461,45 @@ def loop(iterm_sid: str, claude_sid: str, cfg: dict, wake: bool = False) -> None
         gate = Gate(wake, follow, stop=lambda t: is_stop(t, cfg), extra_wake=cfg.get("wake_words") or ())
         idle_s = float(cfg["idle_minutes"]) * 60
         last_active = time.time()   # sends and local commands count; ignored chatter doesn't
+        previous = ""               # the project before the last switch, for "go back"
+        carried = ""                # a local command heard while Claude was working
+        awaiting = ""               # the session whose reply we are still waiting for
+
+        def hear_while_busy(until: float) -> str:
+            if phone_live():
+                time.sleep(0.5)
+                return ""
+            r = record(cfg, wav, deadline=until, also=phone_live)
+            if r != "ok":
+                time.sleep(1.0 if r == "fail" else 0.25)   # "spoke": a reply (maybe ours) began
+                return ""
+            if os.path.getsize(wav) > RATE * 2 * BUSY_MAX_SECONDS:
+                return ""                 # long talk is never a command: don't spend Whisper on it
+            ecfg = effective(cfg, cwd)
+            heard = clean(transcribe(ecfg, wav), ecfg)
+            said = busy_command(heard, cfg, load_panes()) if heard else ""
+            if heard:
+                log(f"while Claude works, {'command' if said else 'dropped'}: {heard}")
+            return said
 
         def switch_to(target, via: str) -> None:
             """Retarget mic + voice to another pane. Used by voice AND the control file."""
-            nonlocal iterm_sid, claude_sid, cwd, last_active
+            nonlocal iterm_sid, claude_sid, cwd, last_active, previous, awaiting
             last_active = time.time()
             if not claude_in_pane(target["iterm_session"]):
                 log(f"{target['project']}: Claude isn't running there ({via})")
                 say_local(f"{target['project']} isn't running Claude any more.")
                 return
+            here = project_of(claude_sid, load_panes(), cwd)
+            if here and norm(here) != norm(target["project"]):
+                previous = here
             cue(cfg, "accepted", block=True)
             if claude_sid:  # voice follows the mic: old pane goes quiet
                 (tmp_dir() / f"claude-voice.{claude_sid}").unlink(missing_ok=True)
+                if awaiting == claude_sid and norm(target["claude_session"]) != norm(claude_sid):
+                    (tmp_dir() / f"claude-voice.once.{claude_sid}").touch()   # its answer, once
+                    log("the reply still owed there will be spoken once, through the line")
+            awaiting = ""
             iterm_sid, claude_sid = target["iterm_session"], target["claude_session"]
             cwd = target.get("cwd", cwd)   # vocabulary follows the target project
             (tmp_dir() / f"claude-voice.{claude_sid}").touch()
@@ -1385,56 +1521,61 @@ def loop(iterm_sid: str, claude_sid: str, cfg: dict, wake: bool = False) -> None
                 else:
                     log(f"asked to switch to unknown project {ctl[1]!r}")
                 continue
-            if phone_live():       # a Talk page is the microphone now (one input at a time)
-                last_active = time.time()   # talking on the phone is not "idle"
-                time.sleep(0.5)
-                continue
-            wait_quiet(cfg)
-            log("listening…")
-            r = record(cfg, wav, deadline=min(last_active + idle_s,
-                                              time.time() + float(cfg["pane_check_seconds"])),
-                       also=phone_live)
-            if r == "timeout":
-                if time.time() >= last_active + idle_s:
-                    log("idle timeout; conversation mode OFF")
-                    cue(cfg, "stopped", block=True)
-                    say_local(f"Nothing for {cfg['idle_minutes']} minutes, so I stopped listening.")
-                    return
-                if not claude_in_pane(iterm_sid):
-                    log("Claude is no longer running in the target pane; conversation mode OFF")
-                    cue(cfg, "stopped", block=True)
-                    say_local("Claude isn't running in that pane any more, so I stopped listening.")
-                    return
-                continue
-            if r == "spoke":
-                if CONTROL().exists() or phone_live():
-                    continue          # a control request or the Talk page interrupted; handled at the loop top
-                log("(Claude started speaking; recording discarded)")
+            if carried:            # said while Claude worked: a local command, no gate
+                text, carried = carried, ""
+            else:
+                if phone_live():       # a Talk page is the microphone now (one input at a time)
+                    last_active = time.time()   # talking on the phone is not "idle"
+                    time.sleep(0.5)
+                    continue
                 wait_quiet(cfg)
-                gate.replied(time.time())   # ANY spoken reply opens the window
-                cue(cfg, "ready", block=True)
-                continue
-            if r == "fail":
-                log("recording failed (mic permission?); stopping")
-                return
-            t0 = time.time()
-            ecfg = effective(cfg, cwd)
-            text = clean(transcribe(ecfg, wav), ecfg)
-            if not text:
-                log(f"(nothing usable heard, {time.time() - t0:.2f}s)")
-                continue
-            log(f"heard ({time.time() - t0:.2f}s): {text}")
-            verdict, text = gate.feed(text, time.time())
-            if verdict == "yes":
-                cue(cfg, "listening", block=True)   # instant; "Yes?" in Kokoro takes ~1 s
-                say_local("Yes?")
-                continue
-            if verdict == "ignore":
-                log(f"ignored (no wake word): {text}")
-                continue
-            if verdict == "hold":
-                log(f"holding (sounds unfinished): {text}")
-                continue
+                log("listening…")
+                r = record(cfg, wav, deadline=min(last_active + idle_s,
+                                                  time.time() + float(cfg["pane_check_seconds"])),
+                           also=phone_live)
+                if r == "timeout":
+                    if time.time() >= last_active + idle_s:
+                        log("idle timeout; conversation mode OFF")
+                        cue(cfg, "stopped", block=True)
+                        say_local(f"Nothing for {cfg['idle_minutes']} minutes, so I stopped listening.")
+                        return
+                    if not claude_in_pane(iterm_sid):
+                        log("Claude is no longer running in the target pane; conversation mode OFF")
+                        cue(cfg, "stopped", block=True)
+                        say_local("Claude isn't running in that pane any more, so I stopped listening.")
+                        return
+                    continue
+                if r in ("spoke", "cut"):
+                    if CONTROL().exists() or phone_live():
+                        continue          # a control request or the Talk page interrupted; handled at the loop top
+                    log("(Claude started speaking; recording discarded)")
+                    wait_quiet(cfg)
+                    if r == "cut":
+                        say_local(MISSED)
+                    gate.replied(time.time())   # ANY spoken reply opens the window
+                    cue(cfg, "ready", block=True)
+                    continue
+                if r == "fail":
+                    log("recording failed (mic permission?); stopping")
+                    return
+                t0 = time.time()
+                ecfg = effective(cfg, cwd)
+                text = clean(transcribe(ecfg, wav), ecfg)
+                if not text:
+                    log(f"(nothing usable heard, {time.time() - t0:.2f}s)")
+                    continue
+                log(f"heard ({time.time() - t0:.2f}s): {text}")
+                verdict, text = gate.feed(text, time.time())
+                if verdict == "yes":
+                    cue(cfg, "listening", block=True)   # instant; "Yes?" in Kokoro takes ~1 s
+                    say_local("Yes?")
+                    continue
+                if verdict == "ignore":
+                    log(f"ignored (no wake word): {text}")
+                    continue
+                if verdict == "hold":
+                    log(f"holding (sounds unfinished): {text}")
+                    continue
             if is_stop(text, cfg):
                 log("stop phrase heard; conversation mode OFF")
                 cue(cfg, "stopped", block=True)
@@ -1458,6 +1599,27 @@ def loop(iterm_sid: str, claude_sid: str, cfg: dict, wake: bool = False) -> None
             if target:
                 switch_to(target, "by voice")
                 continue
+            if not cmd and GO_BACK.match(text):
+                panes = load_panes()
+                back = go_back_target(previous, project_of(claude_sid, panes, cwd), panes)
+                if back:
+                    switch_to(back, "go back")
+                else:
+                    last_active = time.time()
+                    cue(cfg, "accepted", block=True)
+                    log(f"go back: nowhere to go (previous {previous!r})")
+                    say_local("There's no project to go back to. Say switch to, and a project name.")
+                continue
+            if not cmd:   # a short sentence ending in another project's name: ask, don't guess
+                panes = load_panes()
+                guess = switch_guess(text, panes, project_of(claude_sid, panes, cwd))
+                if guess:
+                    cue(cfg, "listening", block=True)
+                    say_local(f"Switch to {guess['project']}? Say yes.")
+                    if confirm_by_voice(cfg, wav, cwd):
+                        switch_to(guess, "asked")
+                        continue
+                    log(f"not switching to {guess['project']}; sending the sentence as said")
             if not cmd and (LIST.match(text) or HELP.match(text)):
                 last_active = time.time()
                 cue(cfg, "accepted", block=True)
@@ -1488,8 +1650,13 @@ def loop(iterm_sid: str, claude_sid: str, cfg: dict, wake: bool = False) -> None
                 time.sleep(1.0)
                 cue(cfg, "ready", block=True)
                 continue
-            log("sent; mic closed until the reply has been spoken")
-            wait_for_reply(cfg, sent_at, claude_sid)
+            log("sent; only local commands until the reply has been spoken")
+            awaiting = claude_sid
+            carried = wait_for_reply(cfg, sent_at, claude_sid, hear=hear_while_busy)
+            if not carried and not CONTROL().exists():
+                awaiting = ""             # the reply came (or never will); nothing owed
+            if carried:
+                continue                  # handled at the loop top, like a fresh sentence
             gate.replied(time.time())   # a reply invites an answer
             cue(cfg, "ready", block=True)
 

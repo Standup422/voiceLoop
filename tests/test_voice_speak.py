@@ -162,6 +162,26 @@ class HookMode(unittest.TestCase):
         self.assertSilentExit0(r)
         self.assertTrue(self.last.read_text().startswith("It worked."))
 
+    def test_a_one_reply_pass_speaks_once(self):
+        """The listener switched away while this session worked: its answer is spoken once."""
+        once = Path(self.env["TMPDIR"]) / f"claude-voice.once.{self.payload['session_id']}"
+        once.touch()
+        self.assertSilentExit0(self.run_hook(json.dumps(self.payload)))
+        self.assertTrue(self.last.read_text().startswith("It worked."))
+        self.assertFalse(once.exists(), "the pass is used up")
+        self.last.unlink()
+        self.run_hook(json.dumps(self.payload))
+        self.assertFalse(self.last.exists(), "the next reply is quiet again")
+
+    def test_a_stale_pass_is_dropped_unspoken(self):
+        once = Path(self.env["TMPDIR"]) / f"claude-voice.once.{self.payload['session_id']}"
+        once.touch()
+        old = time.time() - vs.ONCE_MAX_AGE - 5
+        os.utime(once, (old, old))
+        self.run_hook(json.dumps(self.payload))
+        self.assertFalse(self.last.exists())
+        self.assertFalse(once.exists())
+
     def test_marks_which_session_spoke(self):
         """The listener waits for ITS session's reply, not any reply (claude-voice.spoke.<sid>)."""
         (Path(self.env["CLAUDE_VOICE_DIR"]) / "enabled").touch()
@@ -313,6 +333,13 @@ class HookMode(unittest.TestCase):
         self.assertTrue(self.until(lambda: fake.poll() is not None, 3))
         self.assertEqual(self.waiting(t), [])
 
+    def test_an_unknown_listen_word_never_starts_a_listener(self):
+        env = dict(self.env, ITERM_SESSION_ID="w0t0p0:FAKE")    # 2026-11-29: `voice listen device` started one
+        r = subprocess.run([str(SCRIPT), "listen", "device"], capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("usage", r.stderr)
+        self.assertNotIn("ON", r.stdout)
+
     def test_the_line_is_spoken_in_the_order_it_formed(self):
         t = Path(self.env["TMPDIR"])
         (Path(self.env["CLAUDE_VOICE_DIR"]) / "enabled").touch()
@@ -430,6 +457,7 @@ class HookMode(unittest.TestCase):
         (t / "claude-listen.target").write_text(sid)
         out = json.loads(self.run_hook(msg).stdout)
         self.assertIn("SPOKEN", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("Never change voiceLoop itself", out["hookSpecificOutput"]["additionalContext"])  # 2026-11-27 HA session
         other = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "ffffffff-0000"})
         self.assertEqual(self.run_hook(other).stdout, "")          # another session: untouched
 
