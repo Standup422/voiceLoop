@@ -58,7 +58,7 @@
 # Deps:    stdlib; voice-listen.py in the same folder (and what it needs: whisper-cpp, the
 #          models). For phones: brew mkcert (certificate) and qrencode (QR codes).
 #          Settings: optional "talk" object in ~/.claude/voice/config.json:
-#          {"port": 8445, "tls_port": 8444, "threshold": "0.9%"}  (threshold: the phone is a
+#          {"port": 8445, "tls_port": 8444, "threshold": "0.9%", "warm_voice": true}  (threshold: the phone is a
 #          different microphone from the desk's, so it can have its own; "" = the listener's).
 #          Certificate, key and the paired phones live in ~/.local/share/voiceloop/talk/
 #          (private to this Mac: never in a repo, a backup share or a mirror).
@@ -75,7 +75,9 @@
 #          A session without a pane (the desktop app) cannot be stopped from here.
 #          A notice from the Notification hook (Claude is asking for permission) is spoken
 #          on the page while it waits; the answer is given at the desk.
-#          Reply audio lives in a temp folder only while it plays. Typing into iTerm needs the Automation permission of the app
+#          Reply audio lives in a temp folder only while it plays. With the Kokoro voice, one
+#          `voice-kokoro.py --serve` worker stays loaded while this server runs (first sound
+#          ~0.4 s instead of ~1.1 s; ~700 MB of memory; "warm_voice": false turns it off). Typing into iTerm needs the Automation permission of the app
 #          this server was started from. Not on the phone: "switch to <project>" (the
 #          phone follows the desk).
 #          Requests are checked against the Host and Origin headers, so a web page open in
@@ -129,6 +131,8 @@ DEFAULTS = {
     "port": 8445,        # plain HTTP, this Mac only
     "tls_port": 8444,    # HTTPS for paired phones (needs `setup`)
     "threshold": "",     # "" = the listener's threshold; or the phone mic's own, e.g. "0.9%"
+    "warm_voice": True,  # Kokoro: keep the voice loaded while the server runs (~0.7 s sooner
+                         # per reply; ~700 MB of memory). False = load it for each reply.
 }
 REPLY_PLAY_MAX = 300     # seconds: longest we wait for the page to finish playing a reply
 REPLY_FETCH_MAX = 8.0    # seconds: a page that hasn't asked for the audio by then won't (old page, no tap yet)
@@ -310,15 +314,106 @@ def speak_config() -> dict:
     return c if isinstance(c, dict) else {}
 
 
-def synthesize(lines: list, folder: str) -> None:
-    """lines -> <folder>/0.wav, 1.wav, ... in order. Kokoro when that is the configured
-    voice; `say` otherwise, and for any piece Kokoro did not make (a reply is never lost)."""
-    c = speak_config()
-    kokoro = Path(__file__).resolve().parent / "voice-kokoro.py"
-    if c.get("engine") == "kokoro" and kokoro.exists():
+class KokoroWorker:
+    """`voice-kokoro.py --serve`, kept running for the life of this server. A fresh
+    voice-kokoro.py per reply paid about 1.5 s before its first sentence (Python start and
+    the onnxruntime import 1.0 s, the model 0.4 s; measured 2026-12-01); the warm one pays only
+    the sentence (~0.4 s). It holds the model in memory while the server runs.
+    make() -> True when the worker answered (files it could not make are left to `say`),
+    False when it is not available (the caller uses the cold path). One request at a time."""
+
+    READY_MAX = 60      # seconds for the first start (uv may still be installing Kokoro)
+    REPLY_MAX = 300
+
+    def __init__(self, cmd: list):
+        self.cmd, self.p, self.lock, self.broken = cmd, None, threading.Lock(), False
+
+    def _line(self, timeout: float):
+        import select
+        if not select.select([self.p.stdout], [], [], timeout)[0]:
+            return None
+        raw = self.p.stdout.readline()
         try:
-            subprocess.run([str(kokoro), "--to-dir", folder, "--voice", str(c.get("kokoro_voice") or "bf_emma"),
-                            "--speed", str(float(c.get("kokoro_speed") or 1.0))],
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None
+
+    def _alive(self) -> bool:
+        if self.p is not None and self.p.poll() is None:
+            return True
+        if self.broken:
+            return False
+        try:
+            self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        except OSError as e:
+            vl.log(f"talk: Kokoro worker did not start ({e!r})")
+            self.broken = True
+            return False
+        msg = self._line(self.READY_MAX)
+        if not (msg or {}).get("ready"):
+            vl.log(f"talk: Kokoro worker not ready ({msg!r}); replies use the cold path")
+            self.broken = True        # no model / broken install: don't retry on every reply
+            self.close()
+            return False
+        return True
+
+    def warm(self) -> None:
+        with self.lock:
+            self._alive()
+
+    def make(self, lines: list, folder: str, voice: str, speed: float) -> bool:
+        with self.lock:
+            if not self._alive():
+                return False
+            try:
+                self.p.stdin.write(json.dumps({"dir": folder, "lines": lines, "voice": voice,
+                                               "speed": speed}) + "\n")
+                self.p.stdin.flush()
+                msg = self._line(self.REPLY_MAX)
+            except (OSError, ValueError):
+                msg = None
+            if not msg or "done" not in msg:
+                vl.log(f"talk: Kokoro worker failed ({msg!r}); restarting it next time")
+                self.close()          # a hung or dead worker: the next reply starts a new one
+                return False
+            return True
+
+    def close(self) -> None:
+        p, self.p = self.p, None
+        if p is not None and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        if p is not None:
+            for f in (p.stdin, p.stdout):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+
+
+KOKORO = Path(__file__).resolve().parent / "voice-kokoro.py"
+WORKER = KokoroWorker([str(KOKORO), "--serve"])
+
+
+def synthesize(lines: list, folder: str, worker=None) -> None:
+    """lines -> <folder>/0.wav, 1.wav, ... in order. Kokoro when that is the configured
+    voice (the warm worker; a one-off voice-kokoro.py if the worker is not available);
+    `say` otherwise, and for any piece Kokoro did not make (a reply is never lost)."""
+    c = speak_config()
+    kokoro = KOKORO
+    worker = worker or WORKER
+    voice, speed = str(c.get("kokoro_voice") or "bf_emma"), float(c.get("kokoro_speed") or 1.0)
+    if c.get("engine") == "kokoro" and kokoro.exists() and not worker.make(lines, folder, voice, speed):
+        try:
+            subprocess.run([str(kokoro), "--to-dir", folder, "--voice", voice, "--speed", str(speed)],
                            input="\n".join(lines).encode(), stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=300)
         except (OSError, subprocess.SubprocessError) as e:
@@ -611,9 +706,11 @@ class Talk:
         if not r or r["id"] != rid or i >= r["n"]:
             return 404, b""
         r["asked"] = True
-        wav, nxt = Path(r["dir"]) / f"{i}.wav", Path(r["dir"]) / f"{i + 1}.wav"
+        wav = Path(r["dir"]) / f"{i}.wav"
         try:
-            if wav.exists() and (nxt.exists() or r["done"]):   # never a file still being written
+            # Every writer (Kokoro, `say`) renames a whole file into place, so a file that
+            # exists is finished: serve it at once (until 2026-12-01 piece n waited for n+1).
+            if wav.exists():
                 return 200, wav.read_bytes()
         except OSError:
             pass
@@ -1681,6 +1778,10 @@ def main() -> int:
     for f in vl.tmp_dir().glob("claude-talk.turn.*"):   # turns a previous run was waiting on:
         f.unlink(missing_ok=True)                        # their replies are spoken on the Mac
     threading.Thread(target=talk.run, daemon=True).start()
+    if not tcfg.get("warm_voice", True):
+        WORKER.broken = True             # never started: each reply runs voice-kokoro.py once
+    elif speak_config().get("engine") == "kokoro" and KOKORO.exists():
+        threading.Thread(target=WORKER.warm, daemon=True).start()   # the first reply finds it loaded
     for extra in servers[1:]:
         threading.Thread(target=extra.serve_forever, daemon=True).start()
     # `kill` (and later launchd) sends TERM, not Ctrl-C: end the same clean way.
@@ -1695,6 +1796,7 @@ def main() -> int:
         pass
     finally:
         talk.close()
+        WORKER.close()
         for one in servers:
             one.server_close()
     return 0

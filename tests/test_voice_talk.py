@@ -552,17 +552,20 @@ class Reply(unittest.TestCase):
         self.assertNotIn("mac says", [o[0] for o in t.out])
         self.assertGreater(t.gate.awake_until, time.time())      # the follow-up window is open
 
-    def test_a_piece_is_not_served_before_it_is_finished(self):
+    def test_a_piece_is_served_as_soon_as_it_exists(self):
+        # writers rename whole files into place (.part.wav -> n.wav), so piece 0 no longer
+        # waits for piece 1: that cost one sentence of synthesis before the first sound
         t = make()
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         t.reply = {"id": "abcd1234", "dir": d, "n": 2, "done": False}
         self.assertEqual(t.reply_wav("abcd1234", 0)[0], 425)       # not made yet
-        Path(d, "0.wav").write_bytes(b"half")
-        self.assertEqual(t.reply_wav("abcd1234", 0)[0], 425)       # may still be being written
-        Path(d, "1.wav").write_bytes(b"x")
-        self.assertEqual(t.reply_wav("abcd1234", 0)[0], 200)       # the next one exists: this one is whole
+        Path(d, "0.part.wav").write_bytes(b"half")
+        self.assertEqual(t.reply_wav("abcd1234", 0)[0], 425)       # still being written
+        os.replace(Path(d, "0.part.wav"), Path(d, "0.wav"))
+        self.assertEqual(t.reply_wav("abcd1234", 0), (200, b"half"))
         self.assertEqual(t.reply_wav("abcd1234", 1)[0], 425)
+        Path(d, "1.wav").write_bytes(b"x")
         t.reply["done"] = True
         self.assertEqual(t.reply_wav("abcd1234", 1)[0], 200)
         Path(d, "1.wav").unlink()
@@ -651,6 +654,73 @@ class Synthesize(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(d)), ["0.wav", "1.wav"])
             with wave.open(os.path.join(d, "0.wav")) as w:
                 self.assertGreater(w.getnframes() / w.getframerate(), 0.3)
+
+
+FAKE_KOKORO = r"""
+import json, os, sys
+mode = sys.argv[1]
+if mode == "broken":
+    print(json.dumps({"error": "no model"}), flush=True); sys.exit(1)
+print(json.dumps({"ready": True}), flush=True)
+for raw in sys.stdin:
+    req = json.loads(raw)
+    if mode == "hang":
+        continue
+    for i, line in enumerate(req["lines"]):
+        if line != "FAIL":
+            open(os.path.join(req["dir"], f"{i}.wav"), "w").write(req["voice"] + ":" + line)
+    print(json.dumps({"done": len(req["lines"])}), flush=True)
+"""
+
+
+class KokoroWorker(unittest.TestCase):
+    """The warm worker protocol, with a stand-in for voice-kokoro.py --serve (no model)."""
+
+    def worker(self, mode):
+        w = vt.KokoroWorker([sys.executable, "-c", FAKE_KOKORO, mode])
+        self.addCleanup(w.close)
+        return w
+
+    def folder(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def test_one_process_serves_many_replies(self):
+        w = self.worker("ok")
+        a, b = self.folder(), self.folder()
+        self.assertTrue(w.make(["One.", "Two."], a, "bf_emma", 1.0))
+        pid = w.p.pid
+        self.assertTrue(w.make(["Three."], b, "af_heart", 1.2))
+        self.assertEqual(w.p.pid, pid, "the model must stay loaded between replies")
+        self.assertEqual(Path(a, "1.wav").read_text(), "bf_emma:Two.")
+        self.assertEqual(Path(b, "0.wav").read_text(), "af_heart:Three.")
+
+    def test_a_broken_install_is_tried_once(self):
+        w = self.worker("broken")
+        self.assertFalse(w.make(["One."], self.folder(), "bf_emma", 1.0))
+        self.assertTrue(w.broken)
+        self.assertFalse(w.make(["One."], self.folder(), "bf_emma", 1.0))
+        self.assertIsNone(w.p)
+
+    def test_a_hung_worker_is_dropped_and_restarted(self):
+        w = self.worker("hang")
+        w.REPLY_MAX = 0.5
+        self.assertFalse(w.make(["One."], self.folder(), "bf_emma", 1.0))
+        self.assertIsNone(w.p)                      # killed
+        w.cmd[-1] = "ok"
+        self.assertTrue(w.make(["One."], self.folder(), "bf_emma", 1.0))   # a fresh one next time
+
+    def test_synthesize_uses_the_worker_and_says_the_rest(self):
+        saved = vt.speak_config
+        self.addCleanup(setattr, vt, "speak_config", saved)
+        vt.speak_config = lambda: {"engine": "kokoro", "kokoro_voice": "bf_emma"}
+        d = self.folder()
+        vt.synthesize(["One.", "FAIL"], d, worker=self.worker("ok"))
+        self.assertEqual(Path(d, "0.wav").read_text(), "bf_emma:One.")
+        if shutil.which("say"):                     # the piece Kokoro did not make: `say` makes it
+            with wave.open(os.path.join(d, "1.wav")) as f:
+                self.assertGreater(f.getnframes(), 0)
 
 
 class Worker(unittest.TestCase):

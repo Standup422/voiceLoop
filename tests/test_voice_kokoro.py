@@ -75,5 +75,90 @@ class Helpers(unittest.TestCase):
         self.assertEqual(vk.lang_for("af_heart"), "en-us")
 
 
+
+class Serve(unittest.TestCase):
+    """--serve, the warm worker voice-talk.py keeps running. A fake model: no Kokoro needed."""
+
+    class FakeModel:
+        def create(self, text, voice, speed, lang):
+            if text == "FAIL.":
+                raise RuntimeError("synthesis failed")
+            return text, 24000
+
+    class FakeSF:
+        @staticmethod
+        def write(path, samples, rate):
+            Path(path).write_text(samples)
+
+    def run_serve(self, *requests, load=None):
+        import io
+        import json
+        out = io.StringIO()
+        inp = io.StringIO("".join(json.dumps(r) + "\n" if isinstance(r, dict) else r for r in requests))
+        code = vk.serve(inp, out, load=load or (lambda: (self.FakeModel(), self.FakeSF)))
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def folder(self):
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        return d.name
+
+    def test_ready_then_one_answer_per_request(self):
+        a, b = self.folder(), self.folder()
+        code, msgs = self.run_serve({"dir": a, "lines": ["One.", "Two."]}, "not json\n",
+                                    {"dir": b, "lines": ["Three."], "voice": "af_heart"})
+        self.assertEqual((code, msgs), (0, [{"ready": True}, {"done": 2}, {"error": "bad request"}, {"done": 1}]))
+        self.assertEqual(Path(a, "1.wav").read_text(), "Two.")
+        self.assertEqual(sorted(os.listdir(a)), ["0.wav", "1.wav"])   # no .part files left behind
+
+    def test_a_failed_line_is_skipped(self):
+        d = self.folder()
+        _, msgs = self.run_serve({"dir": d, "lines": ["One.", "FAIL.", "Three."]})
+        self.assertEqual(msgs[1], {"done": 2})
+        self.assertEqual(sorted(os.listdir(d)), ["0.wav", "2.wav"])   # voice-talk.py says the gap
+
+    def test_a_gone_folder_stops_the_work(self):
+        _, msgs = self.run_serve({"dir": "/nonexistent/voiceloop", "lines": ["One."]})
+        self.assertEqual(msgs[1], {"done": 0})
+
+    def test_no_model_says_so_and_exits(self):
+        def broken():
+            raise FileNotFoundError("kokoro-v1.0.onnx")
+        code, msgs = self.run_serve(load=broken)
+        self.assertEqual(code, 1)
+        self.assertIn("kokoro-v1.0.onnx", msgs[0]["error"])
+
+
+MODEL = vk.MODELS / "kokoro-v1.0.onnx"
+
+
+@unittest.skipUnless(MODEL.exists() and os.environ.get("VOICELOOP_SLOW"), "set VOICELOOP_SLOW=1 (needs the Kokoro model)")
+class ServeReal(unittest.TestCase):
+    def test_the_real_worker_makes_wavs(self):
+        import json
+        import subprocess
+        import tempfile
+        import time
+        import wave
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.Popen([str(SCRIPT), "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True)
+            try:
+                self.assertEqual(json.loads(p.stdout.readline()), {"ready": True})
+                t0 = time.time()
+                p.stdin.write(json.dumps({"dir": d, "lines": ["Sure, I can do that."]}) + "\n")
+                p.stdin.flush()
+                self.assertEqual(json.loads(p.stdout.readline()), {"done": 1})
+                warm = time.time() - t0
+                with wave.open(os.path.join(d, "0.wav")) as w:
+                    self.assertGreater(w.getnframes() / w.getframerate(), 0.5)
+                self.assertLess(warm, 1.5, f"warm sentence took {warm:.2f}s")
+            finally:
+                p.stdin.close()
+                p.wait(10)
+                p.stdout.close()
+
+
 if __name__ == "__main__":
     unittest.main()

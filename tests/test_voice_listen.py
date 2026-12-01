@@ -676,6 +676,107 @@ class WaitForReply(unittest.TestCase):
         self.assertLess(time.time() - t0, 1.0)
 
 
+class EchoFilter(unittest.TestCase):
+    """While a reply plays, the mic hears the Mac too. A command counts only when its words
+    are NOT in the reply being spoken (fuzzy: Whisper mishears a computer voice)."""
+
+    def cmd(self, heard, reply):
+        return vl.speaking_command(heard, reply, CFG)
+
+    def test_like(self):
+        self.assertTrue(vl.like("will", "will"))
+        self.assertTrue(vl.like("wil", "will"))            # 4+ letters: 1 edit
+        self.assertTrue(vl.like("kreate", "create"))
+        self.assertTrue(vl.like("javascrip", "javascript"))  # 8+ letters: 2 edits
+        self.assertFalse(vl.like("no", "now"))             # short words: exact only
+        # 4-letter words are 1 edit apart from a lot: a reply saying "shop" or "top" makes a
+        # heard "stop" count as its echo. Wrong that way costs a repeat, never a false stop.
+        self.assertTrue(vl.like("stop", "shop"))
+        self.assertTrue(vl.like("stop", "top"))
+        self.assertFalse(vl.like("stop", "stopped"))
+
+    def test_words_of(self):
+        self.assertEqual(vl.words_of("That's enough, Claude!"), ["thats", "enough", "claude"])
+        self.assertEqual(vl.words_of("It\u2019s fine."), ["its", "fine"])
+
+    def test_echo_of_the_reply_is_no_command(self):
+        reply = "The tests passed. Stop the server before you deploy, or it will fail."
+        self.assertEqual(self.cmd("Stop the server before you deploy.", reply), "")
+        self.assertEqual(self.cmd("Shure, the tests pased.", reply), "")
+        self.assertEqual(self.cmd("Stop listening to the old port.", "Stop listening to the old port."), "")
+
+    def test_a_new_stop_silences_the_mac(self):
+        reply = "The tests passed and the build is green."
+        self.assertEqual(self.cmd("Stop.", reply), "shush")
+        self.assertEqual(self.cmd("the build is green. Stop!", reply), "shush")   # echo + the user in one piece
+        self.assertEqual(self.cmd("Claude, be quiet.", reply), "shush")
+        self.assertEqual(self.cmd("Okay, that's enough.", reply), "shush")
+
+    def test_stop_listening_wins(self):
+        self.assertEqual(self.cmd("Stop listening.", "All done."), "stop listening")
+        self.assertEqual(self.cmd("Okay. Stop listening!", "All done."), "stop listening")
+
+    def test_ordinary_speech_is_dropped(self):
+        # commands only: a sentence over the reply is never a message (decided 2026-12-01)
+        self.assertEqual(self.cmd("Also check the tests when you're done.", "All done."), "")
+        self.assertEqual(self.cmd("Stopwatch app.", "All done."), "")    # whole words only
+
+    def test_echo_share(self):
+        self.assertEqual(vl.echo_share("the build is green", "The build is green."), 1.0)
+        self.assertEqual(vl.echo_share("stop", "The build is green."), 0.0)
+        self.assertEqual(vl.echo_share("", "x"), 0.0)
+
+
+class ListenWhileSpeaking(unittest.TestCase):
+    """listen_while_speaking() with a fake mic stream and a fake Whisper."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.tmp = Path(d.name)
+        saved = vl.tmp_dir
+        self.addCleanup(lambda: setattr(vl, "tmp_dir", saved))
+        vl.tmp_dir = lambda: self.tmp
+        self.wav = str(self.tmp / "u.wav")
+        self.shushed = []
+
+    def loud(self, secs):
+        n = int(vl.RATE * secs)
+        return array.array("h", (int(3000 * math.sin(i / 8)) for i in range(n))).tobytes()
+
+    def run_it(self, heard, reply, speaking_for=2):   # the first look is the entry check
+        vl.LAST_SPOKEN().write_text(reply)
+        left = iter([True] * speaking_for + [False] * 100)
+        said = iter(heard)
+        return vl.listen_while_speaking(CFG, self.wav, stream=io.BytesIO(self.loud(1.0)),
+                                        stt=lambda c, w: next(said, ""),
+                                        quiet=lambda: self.shushed.append(1),
+                                        is_speaking=lambda: next(left))
+
+    def test_stop_silences_and_keeps_listening_mode(self):
+        self.assertEqual(self.run_it(["Stop."], "The build is green."), "")
+        self.assertEqual(self.shushed, [1])
+
+    def test_stop_listening_is_returned(self):
+        self.assertEqual(self.run_it(["Stop listening."], "The build is green."), CFG["stop_phrases"][0])
+        self.assertEqual(self.shushed, [1])
+
+    def test_echo_is_dropped(self):
+        self.assertEqual(self.run_it(["Stop the server."], "Stop the server first."), "")
+        self.assertEqual(self.shushed, [])
+
+    def test_not_speaking_does_nothing(self):
+        got = vl.listen_while_speaking(CFG, self.wav, stream=io.BytesIO(b""),
+                                       stt=lambda c, w: self.fail("no Whisper when silent"),
+                                       is_speaking=lambda: False)
+        self.assertEqual(got, "")
+
+    def test_a_control_request_ends_it(self):
+        vl.CONTROL().write_text("stop")
+        self.assertEqual(self.run_it(["Stop."], "x", speaking_for=50), "")
+        self.assertEqual(self.shushed, [])
+
+
 class OnceCase(unittest.TestCase):
     """Shared setup for listen_once tests: a temp $TMPDIR, no sounds, a fake recorder."""
 
@@ -1141,6 +1242,32 @@ class Pipeline(unittest.TestCase):
     def test_silence_transcribes_to_nothing(self):
         subprocess.run(["sox", "-n", "-r", "16000", "-c", "1", "-b", "16", self.p("s.wav"), "trim", "0", "4"], check=True)
         self.assertEqual(vl.clean(vl.transcribe(CFG, self.p("s.wav")), CFG), "")
+
+
+@unittest.skipUnless(HAVE_AUDIO, "needs say, sox, whisper-cli and a model")
+class EchoAudio(unittest.TestCase):
+    """The real thing without a mic: `say` plays the Mac's reply, Whisper hears it."""
+    setUp, speech, pcm = Pipeline.setUp, Pipeline.speech, Pipeline.pcm   # helpers, not Pipeline's tests
+
+    REPLY = "The tests passed. Stop the old server before you deploy the new build."
+
+    def heard(self, *wavs):
+        vl.write_wav(self.p("out.wav"), self.pcm(*wavs))
+        return vl.clean(vl.transcribe(CFG, self.p("out.wav")), CFG)
+
+    def test_the_macs_own_voice_is_echo(self):
+        self.speech("r.wav", self.REPLY)
+        heard = self.heard("r.wav")
+        self.assertEqual(vl.speaking_command(heard, self.REPLY, CFG), "", heard)
+        self.assertGreater(vl.echo_share(heard, self.REPLY), 0.8, heard)
+
+    def test_a_stop_over_the_reply_counts(self):
+        subprocess.run(["say", "-v", "Daniel", "-o", self.p("u.wav"), "--data-format=LEI16@16000",
+                        "Stop."], check=True)
+        self.speech("r.wav", "The tests passed and the build is green.")
+        heard = self.heard("r.wav", "u.wav")
+        self.assertEqual(vl.speaking_command(heard, "The tests passed and the build is green.", CFG),
+                         "shush", heard)
 
 
 class _VoiceDir(unittest.TestCase):

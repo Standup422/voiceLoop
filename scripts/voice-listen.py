@@ -9,7 +9,10 @@
 #          pre-roll keeps soft first syllables) -> transcribe locally (whisper.cpp
 #          + Silero VAD) -> type it into the Claude pane by iTerm session ID and
 #          press Enter -> close the mic until the reply has been spoken
-#          (voice-speak.py) -> listen again. Local commands (never sent to Claude):
+#          (voice-speak.py) -> listen again. While a reply plays the mic is still heard,
+#          in 3 s pieces, for "stop" (silences the Mac) and "stop listening" ONLY; a word
+#          the reply itself says is the Mac's echo, not a command (speaking_command()).
+#          Local commands (never sent to Claude):
 #          "switch to <project>", "which projects", "voice help", "stop listening".
 #          Spoken slash commands: "command clear" / "slash compact" -> /clear, /compact,
 #          ONLY for names in "commands" (config); "clear" asks for a spoken yes first.
@@ -794,13 +797,16 @@ def speech_on(claude_sid: str) -> bool:
         claude_sid and (tmp_dir() / f"claude-voice.{claude_sid}").exists())
 
 
-def wait_for_reply(cfg: dict, sent_at: float, claude_sid: str = "", hear=None) -> str:
+def wait_for_reply(cfg: dict, sent_at: float, claude_sid: str = "", hear=None,
+                   while_speaking=None) -> str:
     """Half-duplex: nothing is SENT until Claude's reply has been spoken.
     voice-speak.py touches spoke_file(<session>) when it starts speaking that session's
     reply; then we wait for the speech process to exit. Per session since 2026-11-25:
     with one shared file, ANOTHER voiced session's reply ended this wait early.
     `hear(until)`: listen meanwhile for a local command (see busy_command); a non-empty
-    result ends the wait and is returned, so "switch to" works while Claude is busy."""
+    result ends the wait and is returned, so "switch to" works while Claude is busy.
+    `while_speaking()`: listen while the reply plays (see listen_while_speaking); a
+    non-empty result (the stop phrase) is returned the same way."""
     deadline = time.time() + float(cfg["reply_timeout"])
     while time.time() < deadline:
         if not speech_on(claude_sid):
@@ -821,8 +827,9 @@ def wait_for_reply(cfg: dict, sent_at: float, claude_sid: str = "", hear=None) -
     else:
         log("no spoken reply before timeout; listening again")
         return ""
+    said = while_speaking() if while_speaking else ""
     wait_quiet(cfg)
-    return ""
+    return said
 
 
 BUSY_MAX_SECONDS = 5   # a local command is short; longer speech while Claude works is dropped unheard
@@ -1058,6 +1065,136 @@ class Gate:
             return "hold", self.pending
         self.pending = ""
         return "send", text
+
+
+# --- while the Mac speaks: a command, or its own echo? ---------------------------------
+# Half-duplex stays the rule: nothing said while a reply plays is ever sent to Claude. But
+# the mic keeps listening in short pieces, so "stop" can silence the Mac and the stop
+# phrase can end the loop. On open speakers the mic also hears the Mac, so a command
+# counts only when its words are NOT in the reply being spoken. The match is fuzzy because
+# Whisper mishears a computer voice ("shure i wil" for "sure I will"): an exact match
+# would call that echo new speech. Idea from github.com/todoforai/voiceloop (isSelfEcho).
+SHUSH = ("stop", "stop it", "stop that", "stop talking", "be quiet", "quiet", "shush", "enough")
+SPEAKING_PIECE = 3.0   # seconds: while a reply plays, the mic is judged in pieces this long
+
+
+def words_of(text: str) -> list:
+    """Lowercase words, apostrophes dropped ("That's" -> "thats")."""
+    return re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("’", ""))
+
+
+def _edits_within(a: str, b: str, k: int) -> bool:
+    """Levenshtein distance(a, b) <= k (k is 1 or 2, so the plain table is cheap)."""
+    if abs(len(a) - len(b)) > k:
+        return False
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        if min(cur) > k:
+            return False
+        prev = cur
+    return prev[-1] <= k
+
+
+def like(heard: str, said: str) -> bool:
+    """Could `heard` be Whisper's version of `said`? Exact, or within 1 edit for words of
+    4+ letters and 2 edits for 8+ (the LONGER word decides). Short words must match exactly,
+    or "no" would count as "now"."""
+    if heard == said:
+        return True
+    n = max(len(heard), len(said))
+    k = 2 if n >= 8 else 1 if n >= 4 else 0
+    return bool(k) and _edits_within(heard, said, k)
+
+
+def echo_share(heard: str, reply: str) -> float:
+    """Part of the heard words (0..1) that are fuzzily words of the reply. For the log:
+    it shows how much of what the mic hears is the Mac itself."""
+    hw, rw = words_of(heard), set(words_of(reply))
+    return sum(any(like(w, r) for r in rw) for w in hw) / len(hw) if hw else 0.0
+
+
+def _has_run(words: list, phrase: list, same) -> bool:
+    n = len(phrase)
+    return any(all(same(words[i + j], phrase[j]) for j in range(n)) for i in range(len(words) - n + 1))
+
+
+def speaking_command(heard: str, reply: str, cfg: dict) -> str:
+    """What the mic heard while a reply played -> "stop listening" | "shush" | "".
+    The phrase must be in what was heard (exactly, as whole words) and NOT fuzzily in the
+    reply: if the reply says "stop", a heard "stop" is the Mac's own voice (and so is a
+    heard "stop" when the reply says "shop"). No wake word is needed: the worst a wrong
+    "stop" can do is end the speech early, and the reply is still on screen."""
+    hw, rw = words_of(heard), words_of(reply)
+    echo = lambda p: _has_run(rw, p, like)   # noqa: E731
+    for phrase in cfg.get("stop_phrases") or ():
+        p = words_of(phrase)
+        if p and _has_run(hw, p, str.__eq__) and not echo(p):
+            return "stop listening"
+    for phrase in SHUSH:
+        p = words_of(phrase)
+        if _has_run(hw, p, str.__eq__) and not echo(p):
+            return "shush"
+    return ""
+
+
+def shush() -> None:
+    """Silence the Mac the way `voice stop` does (also drops replies waiting in line)."""
+    speak = Path(__file__).resolve().parent / "voice-speak.py"
+    subprocess.run([str(speak), "stop"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=10)
+
+
+def listen_while_speaking(cfg: dict, wav: str, cwd: str = "", also=lambda: False,
+                          stream=None, stt=None, quiet=None, is_speaking=None) -> str:
+    """While a reply plays: hear the mic in short pieces and act on two commands only.
+    "stop" (and the rest of SHUSH) silences the Mac; the stop phrase silences it and is
+    returned, so the caller ends the loop. Everything else, the Mac's own voice included,
+    is dropped and never sent.
+    stream/stt/quiet/is_speaking: test doubles for the mic, Whisper, shush() and speaking()."""
+    is_speaking = is_speaking or speaking
+    if not is_speaking() or also():
+        return ""
+    try:
+        reply = LAST_SPOKEN().read_text()
+    except OSError:
+        reply = ""
+    stt = stt or transcribe
+    quiet = quiet or shush
+    piece = {**cfg, "max_seconds": SPEAKING_PIECE, "preroll": 0.3,
+             "silence_seconds": min(float(cfg["silence_seconds"]), 0.8)}
+    ecfg = effective(cfg, cwd)
+    p = None
+    if stream is None:
+        p = subprocess.Popen(rec_cmd(str(cfg.get("device") or "")), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stream = p.stdout
+    stop = lambda: also() or CONTROL().exists()   # noqa: E731
+    try:
+        while is_speaking() and not stop():
+            status, pcm = capture(stream, piece, interrupted=stop, deadline=time.time() + 1.0)
+            if status == "timeout":
+                continue                      # a quiet second: look at is_speaking() again
+            if status != "ok":
+                break                         # mic gone, or a control request / the phone
+            write_wav(wav, pcm)
+            heard = clean(stt(ecfg, wav), ecfg)
+            if not heard:
+                continue
+            cmd = speaking_command(heard, reply, cfg)
+            log(f"while speaking ({echo_share(heard, reply):.0%} echo), "
+                f"{'command: ' + cmd if cmd else 'dropped'}: {heard}")
+            if cmd:
+                quiet()
+                return cfg["stop_phrases"][0] if cmd == "stop listening" else ""
+    finally:
+        if p is not None:
+            if p.poll() is None:
+                p.terminate()
+            p.wait()
+    return ""
 
 
 # --- app mode: one utterance, for a session that listens for itself ----------------
@@ -1549,7 +1686,10 @@ def loop(iterm_sid: str, claude_sid: str, cfg: dict, wake: bool = False) -> None
                     if CONTROL().exists() or phone_live():
                         continue          # a control request or the Talk page interrupted; handled at the loop top
                     log("(Claude started speaking; recording discarded)")
+                    carried = listen_while_speaking(cfg, wav, cwd, also=phone_live)
                     wait_quiet(cfg)
+                    if carried:
+                        continue          # the stop phrase, said over the reply: handled at the loop top
                     if r == "cut":
                         say_local(MISSED)
                     gate.replied(time.time())   # ANY spoken reply opens the window
@@ -1652,7 +1792,9 @@ def loop(iterm_sid: str, claude_sid: str, cfg: dict, wake: bool = False) -> None
                 continue
             log("sent; only local commands until the reply has been spoken")
             awaiting = claude_sid
-            carried = wait_for_reply(cfg, sent_at, claude_sid, hear=hear_while_busy)
+            carried = wait_for_reply(cfg, sent_at, claude_sid, hear=hear_while_busy,
+                                     while_speaking=lambda: listen_while_speaking(cfg, wav, cwd,
+                                                                                 also=phone_live))
             if not carried and not CONTROL().exists():
                 awaiting = ""             # the reply came (or never will); nothing owed
             if carried:

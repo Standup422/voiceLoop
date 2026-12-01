@@ -16,6 +16,9 @@
 #          Options: --voice bf_emma  --speed 1.0  --fallback-voice Samantha
 #          Benchmark clips (no playback, no `say` fallback; exit 1 if Kokoro can't run):
 #            printf 'One.\nTwo.\n' | voice-kokoro.py --to-dir DIR --voice af_heart  → DIR/0.wav, 1.wav
+#          Warm worker (voice-talk.py keeps one running, so the model loads once):
+#            voice-kokoro.py --serve   → prints {"ready": true}; then per stdin line
+#            {"dir": DIR, "lines": [...], "voice": "bf_emma", "speed": 1.0} → DIR/<n>.wav, {"done": n}
 # Deps:    uv; Python 3.13 (onnxruntime has no 3.15 wheels yet, so the shebang pins it);
 #          kokoro-onnx + soundfile, pinned (uv installs them from PyPI into its cache on the
 #          first run; exclude-newer freezes their dependencies too);
@@ -27,6 +30,7 @@
 #          passes VOICELOOP_T0 (turn end). Lessons: [[A voice loop for Claude Code]].
 
 import argparse
+import json
 import os
 import queue
 import re
@@ -85,6 +89,15 @@ def log_first_audio() -> None:
         pass
 
 
+def write_wav(k, sf, line: str, voice: str, speed: float, path: str) -> None:
+    """One line -> one WAV, written whole: a .part file renamed into place, so a reader that
+    sees <n>.wav never gets half a file (the Talk page serves each one as soon as it exists)."""
+    samples, rate = k.create(line.strip(), voice=voice, speed=speed, lang=lang_for(voice))
+    part = path[:-4] + ".part.wav"
+    sf.write(part, samples, rate)
+    os.replace(part, path)
+
+
 def to_dir(folder: str, lines: list, voice: str, speed: float) -> int:
     """Synthesize each line to <folder>/<n>.wav (Kokoro's own rate, 24 kHz). The model loads
     once for all lines: a process per sentence would pay uv + model start every time."""
@@ -94,11 +107,55 @@ def to_dir(folder: str, lines: list, voice: str, speed: float) -> int:
         k = Kokoro(str(MODELS / "kokoro-v1.0.onnx"), str(MODELS / "voices-v1.0.bin"))
         for i, line in enumerate(lines):
             if line.strip():
-                samples, rate = k.create(line.strip(), voice=voice, speed=speed, lang=lang_for(voice))
-                sf.write(os.path.join(folder, f"{i}.wav"), samples, rate)
+                write_wav(k, sf, line, voice, speed, os.path.join(folder, f"{i}.wav"))
     except Exception as e:
         print(f"voice-kokoro: {e}", file=sys.stderr)
         return 1
+    return 0
+
+
+def serve(inp, out, load=None) -> int:
+    """Warm worker (--serve), kept running by voice-talk.py: start Python, import onnxruntime
+    and load the model ONCE (first sentence ~0.4 s instead of ~1.1 s, measured 2026-12-01).
+    Prints {"ready": true}, then answers each request line
+      {"dir": "...", "lines": ["One.", "Two."], "voice": "bf_emma", "speed": 1.0}
+    with {"done": <files made>} after writing <dir>/<n>.wav. A line that fails is skipped
+    (the caller says it with `say`); a folder that is gone means the reply ended: stop.
+    load: test double returning (kokoro, soundfile)."""
+    def default_load():
+        import soundfile as sf
+        from kokoro_onnx import Kokoro
+        return Kokoro(str(MODELS / "kokoro-v1.0.onnx"), str(MODELS / "voices-v1.0.bin")), sf
+
+    def say_back(msg: dict) -> None:
+        out.write(json.dumps(msg) + "\n")
+        out.flush()
+    try:
+        k, sf = (load or default_load)()
+        k.create("Ready.", voice="bf_emma", speed=1.0, lang="en-gb")   # the first synthesis is slow
+    except Exception as e:                                             # (0.7 vs 0.4 s): pay it now
+        say_back({"error": str(e)[:200]})
+        return 1
+    say_back({"ready": True})
+    for raw in inp:
+        try:
+            req = json.loads(raw)
+            folder, lines = str(req["dir"]), list(req["lines"])
+            voice, speed = str(req.get("voice") or "bf_emma"), float(req.get("speed") or 1.0)
+        except (ValueError, KeyError, TypeError):
+            say_back({"error": "bad request"})
+            continue
+        made = 0
+        for i, line in enumerate(lines):
+            if not os.path.isdir(folder):
+                break                        # the reply ended (stopped, or played elsewhere)
+            if str(line).strip():
+                try:
+                    write_wav(k, sf, str(line), voice, speed, os.path.join(folder, f"{i}.wav"))
+                    made += 1
+                except Exception as e:       # noqa: BLE001
+                    print(f"voice-kokoro: {e}", file=sys.stderr)
+        say_back({"done": made})
     return 0
 
 
@@ -110,7 +167,11 @@ def main() -> int:
     ap.add_argument("--to-dir", default="",
                     help="don't play: write one WAV per stdin LINE (0.wav, 1.wav, …) into this "
                          "folder (voice benchmark). No `say` fallback: exit 1 if Kokoro can't run")
+    ap.add_argument("--serve", action="store_true",
+                    help="warm worker for voice-talk.py: load once, then one JSON request per stdin line")
     a = ap.parse_args()
+    if a.serve:
+        return serve(sys.stdin, sys.stdout)
     if a.to_dir:
         return to_dir(a.to_dir, sys.stdin.read().splitlines(), a.voice, a.speed)
     text = sys.stdin.read().strip()
